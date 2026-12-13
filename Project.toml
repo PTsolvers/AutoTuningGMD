@@ -6,9 +6,11 @@ authors = ["tduretz <duretz@uni-frankfurt.de>"]
 [deps]
 CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
 CellArrays = "d35fcfd7-7af4-4c67-b1aa-d78070614af4"
+DRTools = "c2778373-d352-4825-9be9-4e13c61f0902"
 JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
 JustPIC = "10dc771f-8528-4cd9-9d3b-b21b2e693339"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MAT = "23992714-dd62-5051-b70f-ba57cb901cac"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
 MathTeXEngine = "0a4f8689-d25c-4efe-a92b-7142dfc1aa53"
 ParallelStencil = "94395366-693c-11ea-3b26-d9b7aac5d958"
@@ -20,14 +22,17 @@ TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
 WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [sources]
+DRTools = {rev = "main", url = "https://github.com/tduretz/DRTools.jl"}
 JustPIC = {rev = "main", url = "https://github.com/JuliaGeodynamics/JustPIC.jl.git"}
 
 [compat]
 CairoMakie = "0.15.6"
 CellArrays = "0.3.2"
+DRTools = "0.4"
 JLD2 = "0.6.2"
 JustPIC = "0.5.11"
 LinearAlgebra = "1.11.0"
+MAT = "0.13.0"
 Makie = "0.24.6"
 MathTeXEngine = "0.6.7"
 ParallelStencil = "0.14.3"
