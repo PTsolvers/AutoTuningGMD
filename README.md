@@ -5,11 +5,12 @@
 This repository archives scripts that allow to reproduce results of the submitted manuscript to Geoscientific Model Development.
 Automatic Dynamic Relaxation (DR) and Powell-Hestenes / Dynamic Relaxation (PHDR) solvers using Finite Difference (FD) and Face-Centered Finite Volume (FCFV) discretisations.
 
-The iteration parameters are set automatically with [DRTools.jl](https://github.com/tduretz/DRTools.jl):
+The iteration parameters are set automatically with [DynamicRelaxationTools.jl](https://github.com/tduretz/DynamicRelaxationTools.jl):
 - diagonal preconditioner and λmax by colour probing and Lanczos iterations;
 - λmin estimated during the iterations (Rayleigh quotient), or adaptive-restart DR (AR-DR);
 - balanced inner solves and a penalty parameter set from the viscosity field for the Powell-Hestenes loops;
-- relaxation of nonlinear coefficients.
+- relaxation of nonlinear coefficients;
+- initial guess of each time step by extrapolation of the previous solutions (time-dependent models, `extrap` keyword: 2 = linear, 3 = quadratic, 0 = previous solution).
 
 ## 1D
 

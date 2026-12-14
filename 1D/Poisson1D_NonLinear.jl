@@ -3,7 +3,7 @@
 # q = -k*dTdx
 # 0 = dqdx - b x
 
-using CairoMakie, LinearAlgebra, MathTeXEngine, Printf, DRTools
+using CairoMakie, LinearAlgebra, MathTeXEngine, Printf, DynamicRelaxationTools
 Makie.update_theme!( fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
 
 @views function non_linearity!(k, ∂u∂x, u, k_ref, Δx; n=0.9, ε=1e-6)
@@ -14,7 +14,7 @@ end
 function preconditioner_and_λmax(preconditioning, res!, u, inner, args...; estimator=:gershgorin, k=20)
     x      = view(u, inner)
     R      = zeros(length(x))
-    res_x! = (R, x, args...) -> res!(R, parent(x), args...)  # DRTools interface
+    res_x! = (R, x, args...) -> res!(R, parent(x), args...)  # DynamicRelaxationTools interface
     if estimator === :gershgorin
         g    = λmax_gershgorin(res_x!, R, x, args...; preconditioned=preconditioning)
         PC   = preconditioning ? abs.(g.D) : ones(length(x))
@@ -127,6 +127,6 @@ let
     lines!(ax2, sol.xv, log10.(sol.k), color=:black)
     ax3 = Axis(fig[1, 3], title=L"$$(c) Convergence", xlabel=L"$10^3$ DR iterations", ylabel=L"$\log_{10}$ relative residual")
     lines!(ax3, iter_vec./1000, log10.(err_vec), color=:black)
-    display(fig)
+    isinteractive() && display(fig)
     save(joinpath(@__DIR__, "..", "img", "Poisson1D_NonLinear.png"), fig, px_per_unit=2)
 end

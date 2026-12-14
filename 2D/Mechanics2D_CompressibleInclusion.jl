@@ -1,7 +1,7 @@
 # 2D compressible Stokes inclusion: Powell-Hestenes + dynamic relaxation
 
 # Initialisation
-using Printf, Statistics, LinearAlgebra, DRTools
+using Printf, Statistics, LinearAlgebra, DynamicRelaxationTools
 using CairoMakie
 using MathTeXEngine
 Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
@@ -33,7 +33,7 @@ Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic 
     Ry    .= .-(Pt[:,2:end] .- Pt[:,1:end-1])./Δy .+ (Tyy[:,2:end] .- Tyy[:,1:end-1])./Δy .+ (Txy[2:end,2:end-1] .- Txy[1:end-1,2:end-1])./Δx
     return nothing
 end
-# DRTools interface
+# DynamicRelaxationTools interface
 Residual_Stokes2D_DR!(R, X, A, p) = Residual_Stokes2D!(R[1], R[2], parent(X[1]), parent(X[2]), A, p)
 
 @views function preconditioner_and_λmax(Vx, Vy, A, p; estimator=:lanczos, k=20)
@@ -184,7 +184,7 @@ end
         axislegend(ax3)
         ax4 = Axis(fig[2, 3], aspect=DataAspect(), title=L"$\log_{10}\,\eta$", xlabel=L"$x$", ylabel=L"$y$")
         hm  = heatmap!(ax4, xc, yc, log10.(ηc), colormap=:inferno); Colorbar(fig[2, 4], hm)
-        display(fig)
+        isinteractive() && display(fig)
         save(joinpath(@__DIR__, "..", "img", "Mechanics2D_CompressibleInclusion.png"), fig, px_per_unit=2)
     end
 

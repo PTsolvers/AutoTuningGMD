@@ -1,7 +1,7 @@
 # 2D two-phase poro-viscous inclusion: Powell-Hestenes + dynamic relaxation
 
 # Initialisation
-using Printf, Statistics, LinearAlgebra, DRTools
+using Printf, Statistics, LinearAlgebra, DynamicRelaxationTools
 using CairoMakie
 using MathTeXEngine
 Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
@@ -42,7 +42,7 @@ Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic 
     return nothing
 end
 
-# DRTools interface
+# DynamicRelaxationTools interface
 Residual_V_DR!(R, X, A, p)  = Residual_TwoPhases!(R[1], R[2], A.W.RPf, parent(X[1]), parent(X[2]), A.Pf, A, p)
 Residual_Pf_DR!(R, x, A, p) = Residual_TwoPhases!(A.W.RVx, A.W.RVy, R, A.Vx, A.Vy, parent(x), A, p)
 
@@ -208,7 +208,7 @@ end
     axislegend(ax3)
     ax4 = Axis(fig[2, 3], aspect=DataAspect(), title=L"$\log_{10}\,\eta$", xlabel=L"$x$", ylabel=L"$y$")
     hm  = heatmap!(ax4, xc, yc, log10.(ηc), colormap=:inferno); Colorbar(fig[2, 4], hm)
-    display(fig)
+    isinteractive() && display(fig)
     save(joinpath(@__DIR__, "..", "img", "TwoPhasesMechanics2D_PoroViscousInclusion.png"), fig, px_per_unit=2)
 
     @show iter/ncx

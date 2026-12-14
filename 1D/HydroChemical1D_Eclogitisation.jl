@@ -1,6 +1,6 @@
 # 1D hydro-chemical model of eclogitisation
 
-using CairoMakie, LinearAlgebra, Printf, MAT, DRTools
+using CairoMakie, LinearAlgebra, Printf, MAT, DynamicRelaxationTools
 using MathTeXEngine
 Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
 
@@ -109,7 +109,7 @@ function Residual_HC_sym!(R, y, M, p, LU, s)
         R[i] = -y[i+1]/s.Δt + sqS[i+1] * (Cv_lin[i+1]*(zE - z) - Cv_lin[i]*(z - zW)) / s.Δx^2
     end
 end
-# DRTools interface
+# DynamicRelaxationTools interface
 Residual_HC_sym_DR!(R, x, args...) = Residual_HC_sym!(R, parent(x), args...)
 
 # Linearise, then P and λmax
@@ -137,7 +137,7 @@ function plot_lut(Pf_lt, ρs_tot, ρs_lt, ρf_lt, ρT_lt)
     lines!(ax, Pf_lt./1e9, ρf_lt, color=:red,   linewidth=2, label=L"$\rho_f$")
     lines!(ax, Pf_lt./1e9, ρT_lt, color=:black, linestyle=:dash, linewidth=2, label=L"$\rho_T$")
     axislegend(ax, position=:rc)
-    display(fig)
+    isinteractive() && display(fig)
 end
 
 # Animation of the state: figure built once, one frame per call of state_frame!
@@ -170,7 +170,7 @@ function state_frame!(mv, M, ρT, t, it_evo)
 end
 
 function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout, δρ=50.0, ardr=false, nrestart=10, kwarm=5, ϵ=1e-8,
-                   niter=50_000, verbose=false, show=true, nplot=2)
+                   niter=50_000, verbose=false, show=true, nplot=2, extrap=2)
 
     # Physical parameters
     Lx        = 0.05  # model length [m]
@@ -215,13 +215,14 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
 
     p  = (; Pf_gr_out, ρTWest=ρT[1], npow, k_ηf0, t_pert, Xs_g, Xs_e, ρs_tot)
 
-    # DRTools workspaces
+    # DynamicRelaxationTools workspaces
     x  = view(ρT, 2:ncx+1)
     yw = view(zeros(ncx+2), 2:ncx+1)
     Rw = zeros(ncx)
     ws = ProbeWorkspace(Rw, yw; rowsums=false)
     lw = LanczosWorkspace(Rw, yw; k=20)
     dr = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
+    ex = extrap > 1 ? Extrapolation(x; p=extrap) : nothing  # initial guess of each step (extrap = 0: previous solution)
 
     t = 0.0; iter_tot = 0; it_evo = Int[]; diverged = false
     mv = show ? state_movie(xc, Pfi, M, ρT, Pf_gr_out, ncx) : nothing
@@ -237,48 +238,57 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
         Dcmax = maximum(max.(M.𝐷[1:end-1], M.𝐷[2:end]) ./ M.ρf[2:end-1] ./ βf[2:end-1])
         Δt    = dt_fact*CFL_t*Δx^2*minimum(M.ρf)/maximum(ρT)/Dcmax
         s     = (; t, Δt, Δx, δρ)
-        # Preconditioner and λmax
-        λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s)
-        set_λmax!(dr, λmax); reset_ardr!(dr)
-        err0 = 1.0; iter = 0
-        # Pseudo transient loop
-        for outer iter = 1:niter
-            # Residual
-            Residual_HC!(R, ρT, M, p, LU, s)
-            # λmin or AR-DR coefficients
-            update_dr_parameters!(dr, R, R0, ∂ρT∂τ, PC, iter)
-            # Pseudo-rate and density updates
-            ∂ρT∂τ .= dr.β .* ∂ρT∂τ .+ R ./ PC
-            x     .+= dr.α .* ∂ρT∂τ
-            if iter==1 || mod(iter, nout) == 0
-                err = norm(R)
-                iter==1 && (err0 = err)
-                verbose && @printf("Step %04d --- Iteration %06d: ||R||/||R0|| = %1.3e, λmax = %.4f, λmin = %.3e\n", it, iter, err/err0, dr.λmax, dr.λmin)
-                (!isfinite(err) || err > 1e10*err0) && (diverged = true; break)
-                err/err0 < ϵ && break
-            end
-            if mod(iter, nprobe) == 0
-                # Nonlinear problem
-                ok = try
-                    λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s; v0=v_ritz, kwarm)
-                    true
-                catch e
-                    e isa ArgumentError || rethrow(e)
-                    false
+        # Reference residual: at the previous solution, independent of the initial guess
+        Residual_HC!(R, ρT, M, p, LU, s); err0 = norm(R)
+        # Initial guess: extrapolation of the previous solutions
+        q = ex === nothing ? 1 : extrapolate!(x, ex; Δt)
+        iter = 0
+        for attempt = 1:2  # second attempt: from the previous solution
+            # Preconditioner and λmax
+            λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s)
+            set_λmax!(dr, λmax); reset_ardr!(dr)
+            # Pseudo transient loop
+            for outer iter = 1:niter
+                # Residual
+                Residual_HC!(R, ρT, M, p, LU, s)
+                # λmin or AR-DR coefficients
+                update_dr_parameters!(dr, R, R0, ∂ρT∂τ, PC, iter)
+                # Pseudo-rate and density updates
+                ∂ρT∂τ .= dr.β .* ∂ρT∂τ .+ R ./ PC
+                x     .+= dr.α .* ∂ρT∂τ
+                if iter==1 || mod(iter, nout) == 0
+                    err = norm(R)
+                    verbose && @printf("Step %04d --- Iteration %06d: ||R||/||R0|| = %1.3e, λmax = %.4f, λmin = %.3e\n", it, iter, err/err0, dr.λmax, dr.λmin)
+                    (!isfinite(err) || err > 1e10*err0) && (diverged = true; break)
+                    err/err0 < ϵ && break
                 end
-                ok || (diverged = true; break)
-                set_λmax!(dr, λmax)
+                if mod(iter, nprobe) == 0
+                    # Nonlinear problem
+                    ok = try
+                        λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s; v0=v_ritz, kwarm)
+                        true
+                    catch e
+                        e isa ArgumentError || rethrow(e)
+                        false
+                    end
+                    ok || (diverged = true; break)
+                    set_λmax!(dr, λmax)
+                end
             end
+            iter == niter && (diverged = true)  # no convergence within niter iterations
+            # Failed solve from the extrapolated guess: retry from the previous solution
+            (diverged && q > 1 && restore_previous!(x, ex)) || break
+            verbose && @printf("Step %04d: retry from the previous solution\n", it)
+            iter_tot += iter; diverged = false; q = 1; ∂ρT∂τ .= 0.0
         end
         iter_tot += iter; push!(it_evo, iter)
-        iter == niter && (diverged = true)  # no convergence within niter iterations
         diverged && (verbose && @printf("diverged at step %d\n", it); break)
         t += Δt
         # Visualisation
         show && (it == 1 || mod(it, nplot) == 0 || it == nt) && state_frame!(mv, M, ρT, t, it_evo)
     end
     if show
-        display(mv.fig)
+        isinteractive() && display(mv.fig)
         save(joinpath(@__DIR__, "..", "img", "HydroChemical1D_Eclogitisation.gif"), mv.vs)
     end
     return (; iter_tot, it_evo, diverged, Pf=copy(M.Pf), ρT=copy(ρT), t, ncx)

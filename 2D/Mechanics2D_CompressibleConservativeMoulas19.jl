@@ -1,7 +1,7 @@
 # 2D compressible Stokes, Moulas layer test: Powell-Hestenes + dynamic relaxation
 
 # Initialisation
-using Printf, Statistics, LinearAlgebra, DRTools
+using Printf, Statistics, LinearAlgebra, DynamicRelaxationTools
 using CairoMakie
 using MathTeXEngine
 Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
@@ -60,7 +60,7 @@ end
     return nothing
 end
 
-# DRTools interface
+# DynamicRelaxationTools interface
 Residual_Stokes2D_DR!(R, X, A, p) = Residual_Stokes2D!(R[1], R[2], parent(X[1]), parent(X[2]), A, p)
 
 @views function preconditioner_and_λmax(Vx, Vy, A, p; estimator=:gershgorin, k=20)
@@ -79,7 +79,7 @@ end
 
 # 2D Stokes routine
 @views function Stokes2D(n; form=1, geometry=:layer, verbose=false, ph_inner=:balanced, σ_inner=0.3, ardr=false, nrestart=10,
-                         Δt_fact=0.1, nt=120, nout=100, λmax_estimator=:gershgorin, frames=false)
+                         Δt_fact=0.1, nt=120, nout=100, λmax_estimator=:gershgorin, frames=false, extrap=2)
 
     # Continuity equation
     # form 1 - non-conservative: 1/K*DP/Dt     = -∇·V
@@ -184,14 +184,22 @@ end
     # DR parameters
     dr = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
     ph = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
+    # Initial guess of each step: extrapolation of the previous solutions (extrap = 0: previous solution)
+    ex = extrap > 1 ? Extrapolation((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt); p=extrap) : nothing
 
     ######################## Time loop #######################
     @time for it=1:nt
         time += Δt
         Pt0  .= Pt
         ρ0   .= ρ
+        # Reference residuals: at the previous solution, independent of the initial guess
+        Residual_Stokes2D!(Rx, Ry, Vx, Vy, A, p)
+        errVx0 = norm(Rx .+ (γ_eff[2:end,:].*Rp[2:end,:] .- γ_eff[1:end-1,:].*Rp[1:end-1,:])./Δx)
+        errVy0 = norm(Ry .+ (γ_eff[:,2:end].*Rp[:,2:end] .- γ_eff[:,1:end-1].*Rp[:,1:end-1])./Δy)
+        errPt0 = norm(Rp)
+        # Initial guess
+        ex === nothing || it == 1 || extrapolate!((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt), ex)
         # Iteration loop
-        errVx0 = 1.0;  errVy0 = 1.0;  errPt0 = 1.0 
         errVx00= 1.0;  errVy00= 1.0;
         iter = 1; err_glob = 1.0; ePt = 1.0
         reset_ardr!(dr)  # AR-DR: new ramp at each time step
@@ -226,13 +234,6 @@ end
                 if mod(iter, nout)==0 || iter==1
                     # Error norms
                     errVx = norm(Rx); errVy = norm(Ry); errPt = norm(Rp)
-                    # For relative error metrics
-                    if (itPH==1 && iter==1) 
-                        # Reference
-                        errVx0 = norm(Rx .+ (γ_eff[2:end,:].*Rp[2:end,:] .- γ_eff[1:end-1,:].*Rp[1:end-1,:])./Δx)
-                        errVy0 = norm(Ry .+ (γ_eff[:,2:end].*Rp[:,2:end] .- γ_eff[:,1:end-1].*Rp[:,1:end-1])./Δy)
-                        errPt0 = errPt
-                    end
                     if iter==1 errVx00 = errVx; errVy00 = errVy; end
                     # PT error
                     err_PT = maximum([min(errVx/sqrt(length(Rx)), errVx/errVx00), min(errVy/sqrt(length(Ry)), errVy/errVy00)])
@@ -302,7 +303,7 @@ ax3 = Axis(fig[1, 2], aspect=DataAspect(), title=L"$P$ (form 3)", xlabel=L"$x$",
 hm  = heatmap!(ax3, r.xc, r.yc, res[3].Pt, colormap=:inferno); Colorbar(fig[1, 3], hm)
 ax4 = Axis(fig[2, 2], aspect=DataAspect(), title=L"$P^{(3)} - P^{(1)}$", xlabel=L"$x$", ylabel=L"$y$")
 hm  = heatmap!(ax4, r.xc, r.yc, res[3].Pt .- r.Pt, colormap=:balance); Colorbar(fig[2, 3], hm)
-display(fig)
+isinteractive() && display(fig)
 save(joinpath(@__DIR__, "..", "img", "Mechanics2D_CompressibleConservativeMoulas19.png"), fig, px_per_unit=2)
 
 # Animation (form 1): pressure field and layer/matrix stress differences

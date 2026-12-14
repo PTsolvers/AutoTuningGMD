@@ -1,7 +1,7 @@
 # 2D visco-elasto-plastic Stokes: Powell-Hestenes + dynamic relaxation
 
 # Initialisation
-using CairoMakie, Printf, Statistics, LinearAlgebra, JLD2, DRTools
+using CairoMakie, Printf, Statistics, LinearAlgebra, JLD2, DynamicRelaxationTools
 using MathTeXEngine
 Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
 # Macros
@@ -92,7 +92,7 @@ end
     Ry    .= .-(P_num[:,2:end] .- P_num[:,1:end-1])./Δy .- (Pt[:,2:end] .- Pt[:,1:end-1])./Δy .- (ΔPψ_c[:,2:end] .- ΔPψ_c[:,1:end-1])./Δy .+ (Tyy[:,2:end] .- Tyy[:,1:end-1])./Δy .+ (Txy[2:end,2:end-1] .- Txy[1:end-1,2:end-1])./Δx
     return nothing
 end
-# DRTools interface
+# DynamicRelaxationTools interface
 Residual_VEP_frozen_DR!(R, X, A, p) = Residual_VEP!(R[1], R[2], parent(X[1]), parent(X[2]), A, p; frozen=true)
 
 function preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, p; v0=nothing, k=20, kwarm=5)
@@ -105,7 +105,7 @@ function preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, p; v0=nothing, k=
 end
 
 # 2D Stokes routine
-@views function Stokes2D_VEP(n; nt=50, c_fact=0.5, 𝐶=0.99, nout=25, kwarm=5, ph_inner=:balanced, σ_inner=0.3, rel_drop=1e-1, rel_mode=:linear, rel_θ=1.075, ηrel_mode=:none, ηrel_θ=0.8, save_jld2=true, show=true)
+@views function Stokes2D_VEP(n; nt=50, c_fact=0.5, 𝐶=0.99, nout=25, kwarm=5, ph_inner=:balanced, σ_inner=0.3, rel_drop=1e-1, rel_mode=:linear, rel_θ=1.075, ηrel_mode=:none, ηrel_θ=0.8, extrap=2, extrap_P=false, save_jld2=true, show=true)
     sc = (σ=1e6, t=1e10, L=1e3)
     # Physics
     Lx, Ly   = 2e3/sc.L, 1e3/sc.L  # domain size
@@ -228,6 +228,10 @@ end
     Vy     .=     0*xce .- εbg.*yv'
     Vx[2:end-1,:] .= 0  # ensure non zero initial pressure residual
     Vy[:,2:end-1] .= 0  # ensure non zero initial pressure residual
+    # Initial guess of each step: extrapolation of the previous solutions (extrap = 0: previous solution)
+    # Pressure (extrap_P): no effect when γ_eff = ηb everywhere, since then Pt + γ_eff Rp = Pt0 - ηb ∇V
+    Y  = extrap_P ? (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt) : (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1])
+    ex = extrap > 1 ? Extrapolation(Y; p=extrap) : nothing
     # Time
     Tii_evo = zeros(nt) 
     it_evo  = zeros(nt)
@@ -253,8 +257,17 @@ end
     end
     for it=1:nt
         Txx0 .= Txx; Tyy0 .= Tyy; Txy0 .= Txy; Txy0c .= Txyc;  Txxv0 .= Txxv; Tyyv0 .= Tyyv; Pt0 .= Pt
+        # Reference residuals: at the previous solution, independent of the initial guess
+        # (the relaxed quantities are restored: this evaluation is not an iteration)
+        rlx    = copy.((λ̇c, λ̇v, ηvep_c, ηvep_v))
+        Residual_VEP!(Rx, Ry, Vx, Vy, A, pr)
+        errVx0 = norm(Rx .+ (P_num[2:end,:] .- P_num[1:end-1,:])./Δx)
+        errVy0 = norm(Ry .+ (P_num[:,2:end] .- P_num[:,1:end-1])./Δy)
+        foreach(copyto!, (λ̇c, λ̇v, ηvep_c, ηvep_v), rlx)
+        # Initial guess
+        ex === nothing || it == 1 || extrapolate!(Y, ex)
         # Iteration loop
-        errVx0 = 1.0;  errVy0 = 1.0;  errPt = 1.0
+        errPt = 1.0
         iter=0;  kiter = 0; err_glob = 1.0; err_evo_it .= 0.; err_evo_V .= 0.; err_evo_P .= 0.;
         @time for itPH = 1:1000
             # DR tolerance
@@ -278,11 +291,6 @@ end
                 # Residual check
                 if itPT==1 || mod(iter, nout)==0
                     errVx = norm(Rx); errVy = norm(Ry); errPt = norm(Rp)
-                    # Reference
-                    if itPH==1 && itPT==1
-                        errVx0 = norm(Rx .+ (P_num[2:end,:] .- P_num[1:end-1,:])./Δx)
-                        errVy0 = norm(Ry .+ (P_num[:,2:end] .- P_num[:,1:end-1])./Δy)
-                    end
                     # Global error
                     nλ̇       = norm(λ̇_true_c) + norm(λ̇_true_v)
                     eλ̇       = nλ̇ > 0 ? (norm(λ̇c .- λ̇_true_c) + norm(λ̇v .- λ̇_true_v))/nλ̇ : 0.0
@@ -334,7 +342,7 @@ end
 
     end
     if show
-        display(fig)
+        isinteractive() && display(fig)
         CairoMakie.save(joinpath(@__DIR__, "..", "img", "Mechanics2D_VEVP_ShearBands.gif"), vs)
     end
     n   = length(ηc)

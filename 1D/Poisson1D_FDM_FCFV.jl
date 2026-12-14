@@ -1,6 +1,6 @@
 # 1D Poisson: dynamic relaxation with FDM and FCFV
 
-using CairoMakie, LinearAlgebra, MathTeXEngine, DRTools
+using CairoMakie, LinearAlgebra, MathTeXEngine, DynamicRelaxationTools
 Makie.update_theme!( fonts = (regular = texfont(), bold = texfont(:bold), italic = texfont(:italic)))
 
 # Poisson equation
@@ -10,7 +10,7 @@ Makie.update_theme!( fonts = (regular = texfont(), bold = texfont(:bold), italic
 function preconditioner_and_λmax(preconditioning, res!, u, inner, args...; estimator=:gershgorin, k=20)
     x      = view(u, inner)
     R      = zeros(length(x))
-    res_x! = (R, x, args...) -> res!(R, parent(x), args...)  # DRTools interface
+    res_x! = (R, x, args...) -> res!(R, parent(x), args...)  # DynamicRelaxationTools interface
     if estimator === :gershgorin
         g    = λmax_gershgorin(res_x!, R, x, args...; preconditioned=preconditioning)
         PC   = preconditioning ? abs.(g.D) : ones(length(x))
@@ -327,7 +327,7 @@ let
     ylims!(2.9,5.2)
     axislegend(ax4, position = :lt, framevisible=false, labelsize=14, nbanks=2)  # right-top
 
-    display(fig)
+    isinteractive() && display(fig)
     save(joinpath(@__DIR__, "..", "img", "BasicDyRel.png"), fig, px_per_unit = 4) 
 end
 # -------------------------------------------------------#
@@ -363,6 +363,6 @@ let
     lines!(  ax2, log10.(ncx), log10.(ncx).+1, linestyle=:dash, color=:black, label=L"$$O(1)")
     axislegend(ax2, position = :lt, framevisible=false, labelsize=12)
 
-    display(fig)
+    isinteractive() && display(fig)
     save(joinpath(@__DIR__, "..", "img", "BasicDyRel_vs_ARDR.png"), fig, px_per_unit = 4)
 end
