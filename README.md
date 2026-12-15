@@ -69,5 +69,7 @@ FD and FCFV models of incompressible Stokes flow with many inclusions of variabl
 
 Each script saves its figure (or animation) in `img/`.
 
-## Known issue
+## Known issues
+Stopping test of the incompressible Stokes scripts (`2D/Mechanics2D_Stokes_CompareRaess22.jl`, `2D/Mechanics2D_Stokes_MultipleInclusions.jl`): the initial guess is zero in the interior with pure shear on the boundaries, so the initial residual, the reference of the relative test, is concentrated in the boundary cells. The solves stop early: errors of the solution 30 to 180 times the tolerance (10⁻⁶), against runs converged to 10⁻⁹. They are kept as they are, since their iteration counts are those of the article. A pure-shear guess with the reference taken after `nout` iterations fixes it for the Räss et al. (2022) inclusion (about 3 times the iterations), but makes the `:fixed` inner solves of the multiple inclusions diverge.
+
 Some script rely on [ParallelStencil](https://github.com/omlins/ParallelStencil.jl). Scripts that initialize ParallelStencil in 2D and scripts that used 3D cannot be run within the same Julia session because of the macro-based design of ParallelStencil. Instead, Julia needs to be restarted to account for the differrent macros in 2D and 3D.
