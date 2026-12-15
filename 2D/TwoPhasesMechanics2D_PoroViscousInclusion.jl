@@ -142,8 +142,9 @@ end
     Vy[:,2:end-1]       .= 0  # ensure non zero initial pressure residual
     Pf[2:end-1,2:end-1] .= 1e-3
     # Iteration loop
-    errVx0 = 1.0;  errVy0 = 1.0;  errPf0 = 1.0;   errPt0 = 1.0
-    errVx00= 1.0;  errVy00= 1.0
+    # Stopping (ϵ*sc.err is the error), references at the first check
+    sc_g  = StoppingCriterion(; rtol=ϵ, measures=:rel)  # global: (Vx, Vy, Pf, Pt) after the PH update
+    sc_dr = StoppingCriterion(; rtol=ϵ, measures=:rel)  # DR solves: (Vx, Vy, Pf)
     iter=1; err_glob=1.0; ePt=1.0; err_evo_V=[]; err_evo_Pt=[]; err_evo_Pf=[]; err_evo_it=[]
     @time for itPH = 1:50
         if (err_glob<ϵ) break end
@@ -169,23 +170,21 @@ end
             # Residual check
             if itPT==1 || mod(iter, nout)==0
                 # Pressure residual after the PH update
-                errVx = norm(RVx); errVy = norm(RVy); errPt = norm(RPt .* (1 .- γ_eff ./ ηb ./ (1 .- ϕ))); errPf = norm(RPf)
+                RPtc = RPt .* (1 .- γ_eff ./ ηb ./ (1 .- ϕ))
                 # Reference
                 if itPH==1 && itPT==1
-                    errVx0 = norm(RVx .+ (γ_eff[2:end,:].*RPt[2:end,:] .- γ_eff[1:end-1,:].*RPt[1:end-1,:])./Δx)
-                    errVy0 = norm(RVy .+ (γ_eff[:,2:end].*RPt[:,2:end] .- γ_eff[:,1:end-1].*RPt[:,1:end-1])./Δy)
-                    errPt0 = errPt; errPf0 = errPf
-                    errVx00 = errVx; errVy00 = errVy  # reference of the DR error
+                    set_reference!(sc_g, (norm(RVx .+ (γ_eff[2:end,:].*RPt[2:end,:] .- γ_eff[1:end-1,:].*RPt[1:end-1,:])./Δx),
+                                          norm(RVy .+ (γ_eff[:,2:end].*RPt[:,2:end] .- γ_eff[:,1:end-1].*RPt[:,1:end-1])./Δy),
+                                          norm(RPf), norm(RPtc)))
                 end
                 # Error of the DR unknowns
-                err_PT   = maximum([errVx/errVx00, errVy/errVy00, errPf/errPf0])
-                errPf_ph = norm(RPf .+ γ_eff.*RPt./ηb./(1 .- ϕ))
-                err_glob = maximum([errVx/errVx0, errVy/errVy0, errPf_ph/errPf0, errPt/errPt0])
-                ePt      = errPt/errPt0
+                err_PT   = ϵ*residual_error!(sc_dr, (RVx, RVy, RPf))
+                err_glob = ϵ*residual_error!(sc_g, (RVx, RVy, RPf .+ γ_eff.*RPt./ηb./(1 .- ϕ), RPtc))
+                ePt      = sc_g.rel[4]
                 # Inexact PH: stop the DR solve? (V and Pf residuals both jump at the PH update)
-                ph_check!(ph, err_PT, (sqrt(errVx^2 + errVy^2), errPf),
+                ph_check!(ph, err_PT, (hypot(norm(RVx), norm(RVy)), norm(RPf)),
                           ph.balanced ? (penalty_jump_norm(γ_eff.*RPt, Δx, Δy), norm(γ_eff.*RPt./ηb./(1 .- ϕ))) : (0.0, 0.0))
-                push!(err_evo_V, max(errVx/errVx0, errVy/errVy0)); push!(err_evo_Pt, errPt/errPt0); push!(err_evo_Pf, errPf/errPf0); push!(err_evo_it, iter)
+                push!(err_evo_V, max(sc_g.rel[1], sc_g.rel[2])); push!(err_evo_Pt, ePt); push!(err_evo_Pf, sc_dr.rel[3]); push!(err_evo_it, iter)
             end
             iter += 1
         end

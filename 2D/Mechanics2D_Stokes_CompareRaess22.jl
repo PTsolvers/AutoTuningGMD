@@ -140,14 +140,15 @@ end
     # Time loop
     t=0.0; evo_t=[]; evo_Txx=[]; iter=0; err_glob=1.0
     @views for it = 1:nt
-        errVx0 = 1.0;  errVy0 = 1.0;  errPt0 = 1.0
-        errVx00= 1.0;  errVy00= 1.0
-        iter=0; err_glob=1.0; err_PT=1.0; errPt=1.0; err_evo_V=[]; err_evo_P=[]; err_evo_it=[]
+        # Stopping (ϵ*sc.err is the error): global (Vx, Vy, ∇V), DR solves (Vx, Vy); references at the first check
+        sc_g  = StoppingCriterion(; rtol=ϵ, measures=:rel)
+        sc_dr = StoppingCriterion(; rtol=ϵ, measures=:rel)
+        iter=0; err_glob=1.0; err_PT=1.0; ePt=1.0; err_evo_V=[]; err_evo_P=[]; err_evo_it=[]
         Txx0.=Txx; Tyy0.=Tyy; Txy0.=Txy
         @time for itPH = 1:100
             if (err_glob<ϵ) break end
             # DR tolerance
-            ph_begin!(ph, err_glob, errPt/errPt0, ϵ)
+            ph_begin!(ph, err_glob, ePt, ϵ)
             err_PT = err_glob
             itPT   = 0
             while (!ph.converged && err_glob>ϵ && iter<=iterMax)
@@ -165,24 +166,22 @@ end
                 Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
                 # Residual check
                 if itPT==1 || mod(iter, nout)==0
-                    errVx = norm(Rx); errVy = norm(Ry); errPt = norm(∇V)
                     # Reference
                     if itPH==1 && itPT==1
-                        errVx0 = norm(Rx .- ((γ.*∇V)[2:end,:] .- (γ.*∇V)[1:end-1,:])./Δx)
-                        errVy0 = norm(Ry .- ((γ.*∇V)[:,2:end] .- (γ.*∇V)[:,1:end-1])./Δy)
-                        errPt0 = errPt
-                        errVx00 = errVx; errVy00 = errVy  # reference of the DR error
+                        set_reference!(sc_g, (Rx .- ((γ.*∇V)[2:end,:] .- (γ.*∇V)[1:end-1,:])./Δx,
+                                              Ry .- ((γ.*∇V)[:,2:end] .- (γ.*∇V)[:,1:end-1])./Δy, ∇V))
                     end
                     # Velocity error
-                    err_PT   = max(errVx/errVx00, errVy/errVy00)
-                    err_glob = maximum([errVx/errVx0, errVy/errVy0, errPt/errPt0])
+                    err_PT   = ϵ*residual_error!(sc_dr, (Rx, Ry))
+                    err_glob = ϵ*residual_error!(sc_g, (Rx, Ry, ∇V))
+                    ePt      = sc_g.rel[3]
                     # Inexact PH: stop the DR solve?
-                    ph_check!(ph, err_PT, sqrt(errVx^2 + errVy^2), ph.balanced ? penalty_jump_norm(γ.*∇V, Δx, Δy) : 0.0)
-                    push!(err_evo_V, err_PT); push!(err_evo_P, errPt/errPt0); push!(err_evo_it, iter)
-                    noisy ? @printf("it = %d, iter = %d, err = %1.3e norm[Rx=%1.3e, Ry=%1.3e] \n", it, iter, err_glob, errVx, errVy) : nothing
+                    ph_check!(ph, err_PT, hypot(norm(Rx), norm(Ry)), ph.balanced ? penalty_jump_norm(γ.*∇V, Δx, Δy) : 0.0)
+                    push!(err_evo_V, err_PT); push!(err_evo_P, ePt); push!(err_evo_it, iter)
+                    noisy ? @printf("it = %d, iter = %d, err = %1.3e norm[Rx=%1.3e, Ry=%1.3e] \n", it, iter, err_glob, norm(Rx), norm(Ry)) : nothing
                 end
             end
-            @printf("it = %04d, itPH = %02d iter = %06d iter/nx = %03d, err = %1.3e norm[V=%1.3e, ∇V=%1.3e] \n", it, itPH, iter, iter/ncx, err_glob, err_PT, errPt/errPt0)
+            @printf("it = %04d, itPH = %02d iter = %06d iter/nx = %03d, err = %1.3e norm[V=%1.3e, ∇V=%1.3e] \n", it, itPH, iter, iter/ncx, err_glob, err_PT, ePt)
             Pt .+= γ.*(.-∇V)
             invalidate!(dr)
         end

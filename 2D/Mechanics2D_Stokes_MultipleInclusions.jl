@@ -115,13 +115,14 @@ end
     Vx[2:end-1,:] .= 0
     Vy[:,2:end-1] .= 0
     # Iteration loop
-    errVx0 = 1.0;  errVy0 = 1.0;  errPt0 = 1.0
-    iter=0; err_glob=1.0; err_PT=1.0; errPt=1.0; err_evo_V=Float64[]; err_evo_P=Float64[]; err_evo_it=Int[]
+    # Stopping (ϵ*sc.err is the error): (Vx, Vy, ∇V), reference at the first check
+    sc_g = StoppingCriterion(; rtol=ϵ, measures=:rel)
+    iter=0; err_glob=1.0; err_PT=1.0; ePt=1.0; err_evo_V=Float64[]; err_evo_P=Float64[]; err_evo_it=Int[]
     @time for itPH = 1:200
         if (err_glob<ϵ) break end
         (!isfinite(err_glob) || err_glob > 1e3) && (@warn "diverged at itPH = $itPH"; break)
         # DR tolerance
-        ph_begin!(ph, err_glob, errPt/errPt0, ϵ)
+        ph_begin!(ph, err_glob, ePt, ϵ)
         err_PT = err_glob
         itPT   = 0
         while (!ph.converged && err_glob>ϵ && iter<=iterMax)
@@ -139,23 +140,22 @@ end
             Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
             # Residual check
             if itPT==1 || mod(iter, nout)==0
-                errVx = norm(Rx); errVy = norm(Ry); errPt = norm(∇V)
                 # Reference
                 if itPH==1 && itPT==1
-                    errVx0 = norm(Rx .- ((γ.*∇V)[2:end,:] .- (γ.*∇V)[1:end-1,:])./Δx)
-                    errVy0 = norm(Ry .- ((γ.*∇V)[:,2:end] .- (γ.*∇V)[:,1:end-1])./Δy)
-                    errPt0 = errPt
+                    set_reference!(sc_g, (Rx .- ((γ.*∇V)[2:end,:] .- (γ.*∇V)[1:end-1,:])./Δx,
+                                          Ry .- ((γ.*∇V)[:,2:end] .- (γ.*∇V)[:,1:end-1])./Δy, ∇V))
                 end
                 # Errors
-                err_PT   = max(errVx/errVx0, errVy/errVy0)
-                err_glob = maximum([errVx/errVx0, errVy/errVy0, errPt/errPt0])
+                err_glob = ϵ*residual_error!(sc_g, (Rx, Ry, ∇V))
+                err_PT   = max(sc_g.rel[1], sc_g.rel[2])
+                ePt      = sc_g.rel[3]
                 # Inexact PH: stop the DR solve?
-                ph_check!(ph, err_PT, sqrt(errVx^2 + errVy^2), ph.balanced ? penalty_jump_norm(γ.*∇V, Δx, Δy) : 0.0)
-                push!(err_evo_V, err_PT); push!(err_evo_P, errPt/errPt0); push!(err_evo_it, iter)
+                ph_check!(ph, err_PT, hypot(norm(Rx), norm(Ry)), ph.balanced ? penalty_jump_norm(γ.*∇V, Δx, Δy) : 0.0)
+                push!(err_evo_V, err_PT); push!(err_evo_P, ePt); push!(err_evo_it, iter)
             end
         end
         @printf("itPH = %03d iter = %06d iter/nx = %04d, err = %1.3e norm[V=%1.3e, ∇V=%1.3e], λmin = %1.3e\n",
-                itPH, iter, iter/ncx, err_glob, err_PT, errPt/errPt0, dr.λmin)
+                itPH, iter, iter/ncx, err_glob, err_PT, ePt, dr.λmin)
         Pt .+= γ.*(.-∇V)
         invalidate!(dr)
     end

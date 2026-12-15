@@ -11,6 +11,7 @@ The iteration parameters are set automatically with [DynamicRelaxationTools.jl](
 - balanced inner solves and a penalty parameter set from the viscosity field for the Powell-Hestenes loops;
 - relaxation of nonlinear coefficients;
 - initial guess of each time step by extrapolation of the previous solutions (time-dependent models, `extrap` keyword: 2 = linear, 3 = quadratic, 0 = previous solution).
+- stopping tests with `StoppingCriterion`: relative residual, or the first met of the relative and RMS residuals (Moulas et al. 2019, visco-elasto-viscoplastic, inner solves of the compressible inclusion), per field.
 
 ## 1D
 

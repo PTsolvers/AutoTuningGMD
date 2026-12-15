@@ -111,11 +111,12 @@ function main_FCFV(;ncx, variable_coefficient, preconditioning, tol, c_fact, nou
     β     = (2 .- c.*Δτ) ./ (2 .+ c.*Δτ)  
 
     # Iteration loop
-    iter, err, err0 = 0,  1.0, 1.0
+    iter = 0
     k_rs = 0  # AR-DR: iterations since last restart
     err_vec, iter_vec = [], []
+    sc = StoppingCriterion(; rtol=tol, measures=:rel)  # ‖R‖/‖R⁰‖, reference: first residual
 
-    while err > tol
+    while !sc.converged
 
         # Increment iteration count
         iter  += 1
@@ -141,11 +142,10 @@ function main_FCFV(;ncx, variable_coefficient, preconditioning, tol, c_fact, nou
 
         if mod(iter, nout)==0 || iter==1
             # Residual check
-            (iter == 1) && (err0 = norm(R))
-            err   = norm(R)/err0
-            push!(err_vec, err)
+            residual_error!(sc, R)
+            push!(err_vec, sc.rel[1])
             push!(iter_vec, iter)
-            isnan(err) && error("nan $(iter)")
+            isnan(sc.err) && error("nan $(iter)")
             ardr && continue
             # Rayleigh quotient
             (iter > 1 && !ardr) && (λmin = λmin_Rayleigh(R, R0, ∂u∂τ, PC, α, β))
@@ -202,11 +202,12 @@ function main_FD(;ncx, variable_coefficient, preconditioning, tol, c_fact, nout,
     β     = (2 .- c.*Δτ) ./ (2 .+ c.*Δτ)  
 
     # Iteration loop
-    iter, err, err0 = 0,  1.0, 1.0
+    iter = 0
     k_rs = 0  # AR-DR: iterations since last restart
     err_vec, iter_vec = [], []
+    sc = StoppingCriterion(; rtol=tol, measures=:rel)  # ‖R‖/‖R⁰‖, reference: first residual
 
-    while err > tol
+    while !sc.converged
 
         # Increment iteration count
         iter  += 1
@@ -232,11 +233,10 @@ function main_FD(;ncx, variable_coefficient, preconditioning, tol, c_fact, nout,
 
         if mod(iter, nout)==0 || iter==1
             # Residual check
-            (iter == 1) && (err0 = norm(R))
-            err   = norm(R)/err0
-            push!(err_vec, err)
+            residual_error!(sc, R)
+            push!(err_vec, sc.rel[1])
             push!(iter_vec, iter)
-            isnan(err) && error("nan $(iter)")
+            isnan(sc.err) && error("nan $(iter)")
             ardr && continue
             # Rayleigh quotient
             (iter > 1 && !ardr) && (λmin = λmin_Rayleigh(R, R0, ∂u∂τ, PC, α, β))

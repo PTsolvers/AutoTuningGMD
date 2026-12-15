@@ -78,9 +78,10 @@ function main(; n=1.0, ncx, preconditioning, tol, 𝐶, c_fact, nout, ardr=false
     p = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
     set_λmax!(p, λmax)
     # Iteration loop
-    iter, err, err0 = 0,  1.0, 1.0
+    iter = 0
     err_vec, iter_vec = [], []
-    while err > tol && iter < itmax
+    sc = StoppingCriterion(; rtol=tol, measures=:rel)  # ‖R‖/‖R⁰‖, reference: first residual
+    while !sc.converged && iter < itmax
         # Increment iteration count
         iter  += 1
         # Residual
@@ -93,8 +94,8 @@ function main(; n=1.0, ncx, preconditioning, tol, 𝐶, c_fact, nout, ardr=false
         u[2:end-1] .+= p.α*∂u∂τ
         if mod(iter, nout)==0 || iter==1
             # Residual check
-            (iter == 1) && (err0 = norm(R))
-            err   = norm(R)/err0
+            residual_error!(sc, R)
+            err = sc.rel[1]
             verbose && @printf("DR iter. %05d --- r = %2.1e\n", iter, err)
             push!(err_vec, err)
             push!(iter_vec, iter)

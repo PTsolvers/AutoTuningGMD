@@ -223,6 +223,7 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
     lw = LanczosWorkspace(Rw, yw; k=20)
     dr = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
     ex = extrap > 1 ? Extrapolation(x; p=extrap) : nothing  # initial guess of each step (extrap = 0: previous solution)
+    sc = StoppingCriterion(; rtol=ϵ, measures=:rel)  # ‖R‖/‖R⁰‖, reference: residual at the previous solution
 
     t = 0.0; iter_tot = 0; it_evo = Int[]; diverged = false
     mv = show ? state_movie(xc, Pfi, M, ρT, Pf_gr_out, ncx) : nothing
@@ -239,7 +240,7 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
         Δt    = dt_fact*CFL_t*Δx^2*minimum(M.ρf)/maximum(ρT)/Dcmax
         s     = (; t, Δt, Δx, δρ)
         # Reference residual: at the previous solution, independent of the initial guess
-        Residual_HC!(R, ρT, M, p, LU, s); err0 = norm(R)
+        Residual_HC!(R, ρT, M, p, LU, s); set_reference!(sc, R)
         # Initial guess: extrapolation of the previous solutions
         q = ex === nothing ? 1 : extrapolate!(x, ex; Δt)
         iter = 0
@@ -257,10 +258,10 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
                 ∂ρT∂τ .= dr.β .* ∂ρT∂τ .+ R ./ PC
                 x     .+= dr.α .* ∂ρT∂τ
                 if iter==1 || mod(iter, nout) == 0
-                    err = norm(R)
-                    verbose && @printf("Step %04d --- Iteration %06d: ||R||/||R0|| = %1.3e, λmax = %.4f, λmin = %.3e\n", it, iter, err/err0, dr.λmax, dr.λmin)
-                    (!isfinite(err) || err > 1e10*err0) && (diverged = true; break)
-                    err/err0 < ϵ && break
+                    residual_error!(sc, R)
+                    verbose && @printf("Step %04d --- Iteration %06d: ||R||/||R0|| = %1.3e, λmax = %.4f, λmin = %.3e\n", it, iter, sc.rel[1], dr.λmax, dr.λmin)
+                    (!isfinite(sc.err) || sc.rel[1] > 1e10) && (diverged = true; break)
+                    sc.converged && break
                 end
                 if mod(iter, nprobe) == 0
                     # Nonlinear problem

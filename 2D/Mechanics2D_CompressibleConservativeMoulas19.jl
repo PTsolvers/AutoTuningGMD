@@ -186,6 +186,9 @@ end
     ph = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
     # Initial guess of each step: extrapolation of the previous solutions (extrap = 0: previous solution)
     ex = extrap > 1 ? Extrapolation((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt); p=extrap) : nothing
+    # Stopping: min(relative, RMS) residual per field (rtol = atol = ϵ); ϵ*sc.err is the error
+    sc_g  = StoppingCriterion(; rtol=ϵ, measures=(:rel, :abs))  # global: (Vx, Vy, Pt), reference at the step start
+    sc_dr = StoppingCriterion(; rtol=ϵ, measures=(:rel, :abs))  # DR solves: (Vx, Vy), reference: first residual
 
     ######################## Time loop #######################
     @time for it=1:nt
@@ -194,13 +197,12 @@ end
         ρ0   .= ρ
         # Reference residuals: at the previous solution, independent of the initial guess
         Residual_Stokes2D!(Rx, Ry, Vx, Vy, A, p)
-        errVx0 = norm(Rx .+ (γ_eff[2:end,:].*Rp[2:end,:] .- γ_eff[1:end-1,:].*Rp[1:end-1,:])./Δx)
-        errVy0 = norm(Ry .+ (γ_eff[:,2:end].*Rp[:,2:end] .- γ_eff[:,1:end-1].*Rp[:,1:end-1])./Δy)
-        errPt0 = norm(Rp)
+        set_reference!(sc_g, (Rx .+ (γ_eff[2:end,:].*Rp[2:end,:] .- γ_eff[1:end-1,:].*Rp[1:end-1,:])./Δx,
+                              Ry .+ (γ_eff[:,2:end].*Rp[:,2:end] .- γ_eff[:,1:end-1].*Rp[:,1:end-1])./Δy, Rp))
+        reset_reference!(sc_dr)
         # Initial guess
         ex === nothing || it == 1 || extrapolate!((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt), ex)
         # Iteration loop
-        errVx00= 1.0;  errVy00= 1.0;
         iter = 1; err_glob = 1.0; ePt = 1.0
         reset_ardr!(dr)  # AR-DR: new ramp at each time step
         # Powell-Hestenes
@@ -233,17 +235,13 @@ end
                 # Residual check
                 if mod(iter, nout)==0 || iter==1
                     # Error norms
-                    errVx = norm(Rx); errVy = norm(Ry); errPt = norm(Rp)
-                    if iter==1 errVx00 = errVx; errVy00 = errVy; end
-                    # PT error
-                    err_PT = maximum([min(errVx/sqrt(length(Rx)), errVx/errVx00), min(errVy/sqrt(length(Ry)), errVy/errVy00)])
+                    # DR error
+                    err_PT   = ϵ*residual_error!(sc_dr, (Rx, Ry))
                     # Global error
-                    eVx = min(errVx/sqrt(length(Rx)), errVx/errVx0)
-                    eVy = min(errVy/sqrt(length(Ry)), errVy/errVy0)
-                    ePt = min(errPt/sqrt(length(Rp)), errPt/errPt0)
-                    err_glob = maximum([eVx, eVy, ePt])
+                    err_glob = ϵ*residual_error!(sc_g, (Rx, Ry, Rp))
+                    eVx, eVy, ePt = min.(sc_g.rel, sc_g.abs)
                     # Inexact PH: stop the DR solve?
-                    ph_check!(ph, err_PT, sqrt(errVx^2 + errVy^2), ph.balanced ? penalty_jump_norm(γ_eff.*Rp, Δx, Δy) : 0.0)
+                    ph_check!(ph, err_PT, hypot(norm(Rx), norm(Ry)), ph.balanced ? penalty_jump_norm(γ_eff.*Rp, Δx, Δy) : 0.0)
                     verbose && @printf("---> itPH = %02d iter = %06d iter/nx = %03d, err PT = %1.3e, err glob = %1.3e norm[Rx=%1.3e, Ry=%1.3e, Rp=%1.3e]\n", itPH, iter, iter/ncx, err_PT, err_glob, eVx, eVy, ePt)
                 end
                 iter += 1 

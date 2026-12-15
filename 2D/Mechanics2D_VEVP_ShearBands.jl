@@ -230,6 +230,8 @@ end
     Vy[:,2:end-1] .= 0  # ensure non zero initial pressure residual
     # Initial guess of each step: extrapolation of the previous solutions (extrap = 0: previous solution)
     # Pressure (extrap_P): no effect when γ_eff = ηb everywhere, since then Pt + γ_eff Rp = Pt0 - ηb ∇V
+    # Stopping: min(relative, RMS) momentum residual (rtol = atol = ϵ; ϵ*stop.err is the error), reference at the step start
+    stop = StoppingCriterion(; rtol=ϵ, measures=(:rel, :abs))
     Y  = extrap_P ? (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt) : (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1])
     ex = extrap > 1 ? Extrapolation(Y; p=extrap) : nothing
     # Time
@@ -261,8 +263,7 @@ end
         # (the relaxed quantities are restored: this evaluation is not an iteration)
         rlx    = copy.((λ̇c, λ̇v, ηvep_c, ηvep_v))
         Residual_VEP!(Rx, Ry, Vx, Vy, A, pr)
-        errVx0 = norm(Rx .+ (P_num[2:end,:] .- P_num[1:end-1,:])./Δx)
-        errVy0 = norm(Ry .+ (P_num[:,2:end] .- P_num[:,1:end-1])./Δy)
+        set_reference!(stop, (Rx .+ (P_num[2:end,:] .- P_num[1:end-1,:])./Δx, Ry .+ (P_num[:,2:end] .- P_num[:,1:end-1])./Δy))
         foreach(copyto!, (λ̇c, λ̇v, ηvep_c, ηvep_v), rlx)
         # Initial guess
         ex === nothing || it == 1 || extrapolate!(Y, ex)
@@ -290,14 +291,14 @@ end
                 Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
                 # Residual check
                 if itPT==1 || mod(iter, nout)==0
-                    errVx = norm(Rx); errVy = norm(Ry); errPt = norm(Rp)
-                    # Global error
+                    errPt = norm(Rp)
+                    # Global error: momentum residuals and plastic multiplier
                     nλ̇       = norm(λ̇_true_c) + norm(λ̇_true_v)
                     eλ̇       = nλ̇ > 0 ? (norm(λ̇c .- λ̇_true_c) + norm(λ̇v .- λ̇_true_v))/nλ̇ : 0.0
-                    err_glob = maximum([min(errVx/errVx0, errVx), min(errVy/errVy0, errVy), eλ̇])
+                    err_glob = max(ϵ*residual_error!(stop, (Rx, Ry)), eλ̇)
                     err_PT   = err_glob
                     # Inexact PH: stop the DR solve?
-                    ph_check!(ph, err_PT, sqrt(errVx^2 + errVy^2), ph.balanced ? penalty_jump_norm(P_num, Δx, Δy) : 0.0)
+                    ph_check!(ph, err_PT, hypot(norm(Rx), norm(Ry)), ph.balanced ? penalty_jump_norm(P_num, Δx, Δy) : 0.0)
                     kiter += 1
                     err_evo_V[kiter] = err_glob; err_evo_P[kiter] = errPt; err_evo_it[kiter] = iter
                 end
