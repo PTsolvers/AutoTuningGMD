@@ -223,11 +223,10 @@ end
     dr   = DRParams(; c_fact, 𝐶, nout)
     ph   = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
     set_λmax!(dr, λmax)
-    # Initial condition
+    # Initial condition: pure shear. A zero interior with pure shear on the boundaries would concentrate the initial
+    # residual in the boundary cells: as reference of the relative test at the first step, it would stop it early
     Vx     .=   εbg.*xv .+    0*yce'
     Vy     .=     0*xce .- εbg.*yv'
-    Vx[2:end-1,:] .= 0  # ensure non zero initial pressure residual
-    Vy[:,2:end-1] .= 0  # ensure non zero initial pressure residual
     # Initial guess of each step: extrapolation of the previous solutions (extrap = 0: previous solution)
     # Pressure (extrap_P): no effect when γ_eff = ηb everywhere, since then Pt + γ_eff Rp = Pt0 - ηb ∇V
     # Stopping: min(relative, RMS) momentum residual (rtol = atol = ϵ; ϵ*stop.err is the error), reference at the step start
