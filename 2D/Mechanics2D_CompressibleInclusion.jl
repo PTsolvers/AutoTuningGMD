@@ -35,6 +35,12 @@ Makie.update_theme!(fonts = (regular = texfont(), bold = texfont(:bold), italic 
 end
 # DynamicRelaxationTools interface
 Residual_Stokes2D_DR!(R, X, A, p) = Residual_Stokes2D!(R[1], R[2], parent(X[1]), parent(X[2]), A, p)
+# FSAI preconditioner (DynamicRelaxationTools): coefficients and λmax of G A Gᵀ
+function fsai_and_λmax(res!, R, X, A, p; k=20)
+    Mf = FSAIPreconditioner(R, X)
+    fsai_preconditioner!(Mf, res!, R, X, A, p; base=:zero)
+    return Mf, λmax_lanczos(res!, R, X, A, p; M=Mf, k, base=:zero, bound=:ritz).λmax
+end
 
 @views function preconditioner_and_λmax(Vx, Vy, A, p; estimator=:lanczos, k=20)
     X  = (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1])
@@ -52,7 +58,8 @@ end
 
 # 2D Stokes routine
 @views function Stokes2D(n; ph_inner = :balanced, σ_inner = 0.3, nout = 10, ardr = true, nrestart = 5, estimator = :lanczos,
-                         c_fact = 0.5, 𝐶 = 0.99, maxit_nx = Inf, show = true)
+                         c_fact = 0.5, 𝐶 = 0.99, maxit_nx = Inf, show = true, precond = :jacobi)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
     # Physics
     Lx, Ly   = 1.0, 1.0  # domain size
     radi     = 0.2  # inclusion radius
@@ -110,6 +117,9 @@ end
     p = (; Δx, Δy, comp)
     # Diagonal preconditioner and maximum eigenvalue
     PCx, PCy, λmax = preconditioner_and_λmax(Vx, Vy, A, p; estimator)
+    if precond === :fsai     # FSAI preconditioner (DynamicRelaxationTools): coefficients, λmax of G A Gᵀ
+        Mf, λmax = fsai_and_λmax(Residual_Stokes2D_DR!, (zero(Rx), zero(Ry)), (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]), A, p)
+    end
     # DR parameters
     dr = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
     ph = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
@@ -125,7 +135,7 @@ end
     sc_dr = StoppingCriterion(; rtol=ϵ, measures=(:rel, :abs))  # DR solves: min(relative, RMS) of (Vx, Vy)
     iter=1; err_glob=1.0; ePt=1.0; err_evo_V=[]; err_evo_P=[]; err_evo_it=[]
     ph_evo_it = Int[]; ph_evo_err = Float64[]  # global error at each PH iteration
-    @time for itPH = 1:50
+    t_loop = @elapsed for itPH = 1:50
         if (err_glob<ϵ) break end
         (err_glob > 1e3 || !isfinite(err_glob)) && (@warn "diverged at itPH = $itPH"; break)
         iter > maxit_nx*ncx && (@warn "iteration cap reached at itPH = $itPH"; break)
@@ -137,14 +147,19 @@ end
             itPT   += 1
             # Residuals
             Residual_Stokes2D!(Rx, Ry, Vx, Vy, A, p)
-            # λmin or AR-DR coefficients
-            update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
-            # Damping-pong + preconditioning
-            ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
-            ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
-            # PT updates
-            Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
-            Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+            if precond === :jacobi
+                # λmin or AR-DR coefficients
+                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
+                # Damping-pong + preconditioning
+                ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
+                ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
+                # PT updates
+                Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
+                Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+            else
+                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), Mf, iter)
+                dr_update!((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]), (∂Vx∂τ, ∂Vy∂τ), (Rx, Ry), Mf, dr)
+            end
             # Residual check
             if itPT==1 || mod(iter, nout)==0
                 # Pressure residual after the PH update
@@ -170,6 +185,8 @@ end
         invalidate!(dr)
     end
 
+    @printf("%s: λmax = %1.3e, %d iterations, iter/nx = %.1f, %.2f s (%.2f μs/iteration)\n",
+            precond, λmax, iter, iter/ncx, t_loop, 1e6*t_loop/iter)
     # Plotting
     if show
         fig = Figure(size=(900, 750))
@@ -193,7 +210,7 @@ end
     @show η_g = exp( sum( 1.0/n*log.(ηc)))
     @show η_a = mean(ηc)
 
-    return (; iter, ncx, λmax, Pt=copy(Pt), err_glob)
+    return (; iter, ncx, λmax, Pt=copy(Pt), err_glob, t_loop)
 end
 
 n = 8

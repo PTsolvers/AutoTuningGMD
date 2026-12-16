@@ -103,9 +103,18 @@ function preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, p; v0=nothing, k=
          λmax_lanczos!(lw, Residual_VEP_frozen_DR!, Rw, X, A, p; D=pc.D, k=kwarm, base=:zero, bound=:sharp, v0)
     return l.λmax, l.u
 end
+# FSAI preconditioner (DynamicRelaxationTools) and λmax of G A Gᵀ (warm Lanczos start from the previous Ritz vector)
+function fsai_preconditioner_and_λmax!(Mf, lw, X, Rw, A, p; v0=nothing, k=20, kwarm=5)
+    fsai_preconditioner!(Mf, Residual_VEP_frozen_DR!, Rw, X, A, p; base=:zero)
+    l = v0 === nothing ?
+        λmax_lanczos!(lw, Residual_VEP_frozen_DR!, Rw, X, A, p; M=Mf, k,        base=:zero, bound=:ritz) :
+        λmax_lanczos!(lw, Residual_VEP_frozen_DR!, Rw, X, A, p; M=Mf, k=kwarm, base=:zero, bound=:sharp, v0)
+    return l.λmax, l.u
+end
 
 # 2D Stokes routine
-@views function Stokes2D_VEP(n; nt=50, c_fact=0.5, 𝐶=0.99, nout=25, kwarm=5, ph_inner=:balanced, σ_inner=0.3, rel_drop=1e-1, rel_mode=:linear, rel_θ=1.075, ηrel_mode=:none, ηrel_θ=0.8, extrap=2, extrap_P=false, save_jld2=true, show=true)
+@views function Stokes2D_VEP(n; nt=50, c_fact=0.5, 𝐶=0.99, nout=25, kwarm=5, ph_inner=:balanced, σ_inner=0.3, rel_drop=1e-1, rel_mode=:linear, rel_θ=1.075, ηrel_mode=:none, ηrel_θ=0.8, extrap=2, extrap_P=false, save_jld2=true, show=true, precond=:jacobi)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
     sc = (σ=1e6, t=1e10, L=1e3)
     # Physics
     Lx, Ly   = 2e3/sc.L, 1e3/sc.L  # domain size
@@ -218,7 +227,12 @@ end
     ws = ProbeWorkspace(Rw, X; rowsums=false)
     lw = LanczosWorkspace(Rw, X; k=20)
     # Diagonal preconditioner and maximum eigenvalue
-    λmax, v_ritz = preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, pr)
+    if precond === :jacobi
+        λmax, v_ritz = preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, pr)
+    else
+        Mf = FSAIPreconditioner(Rw, X)
+        λmax, v_ritz = fsai_preconditioner_and_λmax!(Mf, lw, X, Rw, A, pr)
+    end
     # Pseudo time step is proportional to λmax
     dr   = DRParams(; c_fact, 𝐶, nout)
     ph   = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
@@ -256,7 +270,7 @@ end
         colsize!(fig.layout, 1, Relative(0.43)); colsize!(fig.layout, 3, Relative(0.43))
         vs  = VideoStream(fig; framerate=6)
     end
-    for it=1:nt
+    t_loop = @elapsed for it=1:nt
         Txx0 .= Txx; Tyy0 .= Tyy; Txy0 .= Txy; Txy0c .= Txyc;  Txxv0 .= Txxv; Tyyv0 .= Tyyv; Pt0 .= Pt
         # Reference residuals: at the previous solution, independent of the initial guess
         # (the relaxed quantities are restored: this evaluation is not an iteration)
@@ -280,14 +294,19 @@ end
                 itg    += 1
                 # Residuals
                 Residual_VEP!(Rx, Ry, Vx, Vy, A, pr)
-                # λmin update
-                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
-                # Damping-pong + preconditioning
-                ∂Vx∂τ  .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
-                ∂Vy∂τ  .= dr.β.*∂Vy∂τ .+ Ry./PCy
-                # PT updates
-                Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
-                Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+                if precond === :jacobi
+                    # λmin update
+                    update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
+                    # Damping-pong + preconditioning
+                    ∂Vx∂τ  .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
+                    ∂Vy∂τ  .= dr.β.*∂Vy∂τ .+ Ry./PCy
+                    # PT updates
+                    Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
+                    Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+                else
+                    update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), Mf, iter)
+                    dr_update!(X, (∂Vx∂τ, ∂Vy∂τ), (Rx, Ry), Mf, dr)
+                end
                 # Residual check
                 if itPT==1 || mod(iter, nout)==0
                     errPt = norm(Rp)
@@ -303,7 +322,11 @@ end
                 end
                 if mod(iter, nout)==0
                     # Preconditioner and λmax
-                    λmax, v_ritz = preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, pr; v0=v_ritz, kwarm)
+                    if precond === :jacobi
+                        λmax, v_ritz = preconditioner_and_λmax!(PCx, PCy, ws, lw, X, Rw, A, pr; v0=v_ritz, kwarm)
+                    else
+                        λmax, v_ritz = fsai_preconditioner_and_λmax!(Mf, lw, X, Rw, A, pr; v0=v_ritz, kwarm)
+                    end
                     set_λmax!(dr, λmax)
                 end
             end
@@ -349,7 +372,8 @@ end
     @show η_h = 1.0 / sum(1.0/n ./ηc)
     @show η_g = exp( sum( 1.0/n*log.(ηc)))
     @show η_a = mean(ηc)
-    return (; itg, ncx, it_evo, Tii_evo, Pt=copy(Pt))
+    @printf("%s: %d iterations, %.2f s (%.2f μs/iteration)\n", precond, itg, t_loop, 1e6*t_loop/itg)
+    return (; itg, ncx, it_evo, Tii_evo, Pt=copy(Pt), t_loop)
 end
 
 Stokes2D_VEP(4)

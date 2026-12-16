@@ -79,7 +79,8 @@ end
 
 # 2D Stokes routine
 @views function Stokes2D(n; form=1, geometry=:layer, verbose=false, ph_inner=:balanced, σ_inner=0.3, ardr=false, nrestart=10,
-                         Δt_fact=0.1, nt=120, nout=100, λmax_estimator=:gershgorin, frames=false, extrap=2)
+                         Δt_fact=0.1, nt=120, nout=100, λmax_estimator=:gershgorin, frames=false, extrap=2, precond=:jacobi)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
 
     # Continuity equation
     # form 1 - non-conservative: 1/K*DP/Dt     = -∇·V
@@ -183,6 +184,9 @@ end
     p = (; ρref, Δt, Δx, Δy, form)
     # DR parameters
     dr = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
+    # FSAI preconditioner (DynamicRelaxationTools), rebuilt with the operator at each PH iteration
+    XV = (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]); Rw = (zero(Rx), zero(Ry))
+    Mf, lw = precond === :fsai ? (FSAIPreconditioner(Rw, XV), LanczosWorkspace(Rw, XV; k=20)) : (nothing, nothing)
     ph = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
     # Initial guess of each step: extrapolation of the previous solutions (extrap = 0: previous solution)
     ex = extrap > 1 ? Extrapolation((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1], Pt); p=extrap) : nothing
@@ -191,7 +195,7 @@ end
     sc_dr = StoppingCriterion(; rtol=ϵ, measures=(:rel, :abs))  # DR solves: (Vx, Vy), reference: first residual
 
     ######################## Time loop #######################
-    @time for it=1:nt
+    t_loop = @elapsed for it=1:nt
         time += Δt
         Pt0  .= Pt
         ρ0   .= ρ
@@ -212,6 +216,10 @@ end
             (itPH == 50) && (ph_cap += 1)
             # Diagonal preconditioner and maximum eigenvalue
             PCx, PCy, λmax = preconditioner_and_λmax(Vx, Vy, A, p; estimator=λmax_estimator)
+            if precond === :fsai     # FSAI coefficients, λmax of G A Gᵀ (Lanczos)
+                fsai_preconditioner!(Mf, Residual_Stokes2D_DR!, Rw, XV, A, p; base=:zero)
+                λmax = λmax_lanczos!(lw, Residual_Stokes2D_DR!, Rw, XV, A, p; M=Mf, k=20, base=:zero, bound=:ritz).λmax
+            end
             # Pseudo time step is proportional to λmax
             set_λmax!(dr, λmax)
             # DR tolerance
@@ -224,14 +232,19 @@ end
                 itPT   += 1
                 # Residuals
                 Residual_Stokes2D!(Rx, Ry, Vx, Vy, A, p)
-                # λmin or AR-DR coefficients
-                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
-                # Damping-pong + preconditioning
-                ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
-                ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
-                # PT updates
-                Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
-                Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+                if precond === :jacobi
+                    # λmin or AR-DR coefficients
+                    update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
+                    # Damping-pong + preconditioning
+                    ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
+                    ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
+                    # PT updates
+                    Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
+                    Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+                else
+                    update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), Mf, iter)
+                    dr_update!(XV, (∂Vx∂τ, ∂Vy∂τ), (Rx, Ry), Mf, dr)
+                end
                 # Residual check
                 if mod(iter, nout)==0 || iter==1
                     # Error norms
@@ -256,10 +269,11 @@ end
         frames && push!(P_evo, copy(Pt))
         verbose && @printf("it = %03d, t/tM = %1.2e, iter/nx = %d, ΔP = %1.4e, Δτxx = %1.4e\n", it, time/tM, iter/ncx, ΔP_evo[end], Δτ_evo[end])
     end
+    @printf("%s: %d iterations, %.2f s (%.2f μs/iteration)\n", precond, iter_tot, t_loop, 1e6*t_loop/iter_tot)
     @printf("form %d (%s, %s, ardr=%s): mean iter/nx per step = %.1f, mean PH iter per step = %.1f, steps hitting the PH cap = %d\n", form, geometry, ph_inner, ardr, iter_tot/nt/ncx, ph_tot/nt, ph_cap)
     @printf("    final Δτ = %.3e (λmax = %.3f), λmin = %.3e\n", dr.Δτ, dr.λmax, dr.λmin)
 
-    return (; iter_nx=iter_tot/nt/ncx, P_evo, t_evo, ΔP_evo, Δτ_evo, tM, Pt=copy(Pt), ∇V=copy(∇V), xc, yc, η0, ηi, εbg, K0, Ly, h = geometry==:layer ? h : NaN)
+    return (; iter_nx=iter_tot/nt/ncx, iter_tot, t_loop, ph_cap, P_evo, t_evo, ΔP_evo, Δτ_evo, tM, Pt=copy(Pt), ∇V=copy(∇V), xc, yc, η0, ηi, εbg, K0, Ly, h = geometry==:layer ? h : NaN)
 end
 
 # Run the 3 formulations

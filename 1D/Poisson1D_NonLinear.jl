@@ -45,7 +45,9 @@ function Residual_FD_1D!(R, u, q, k, b, uBC, Δx,   ∂u∂x, k_ref, nonlinear, 
 end
 
 function main(; n=1.0, ncx, preconditioning, tol, 𝐶, c_fact, nout, ardr=false, nrestart=10, estimator=:lanczos, verbose=true, itmax=10^6,
-              rel_mode=:linear, rel_θ=0.5, pevery=20)
+              rel_mode=:linear, rel_θ=0.5, pevery=20, precond=:jacobi)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
+    precond === :fsai && !preconditioning && throw(ArgumentError("precond = :fsai requires preconditioning = true"))
     # Definition of computation domain
     L    = 1.0
     Δx   = L/ncx
@@ -74,6 +76,15 @@ function main(; n=1.0, ncx, preconditioning, tol, 𝐶, c_fact, nout, ardr=false
     # Diagonal preconditioner and maximum eigenvalue
     non_linearity!(k, ∂u∂x, u, k_ref, Δx, n=n)
     PC, λmax = preconditioner_and_λmax(preconditioning, Residual_FD_1D!, u, 2:ncx+1, q, k, b, uBC, Δx, ∂u∂x, k_ref, false, n; estimator)
+    # FSAI: frozen (linearised) residual, coefficients and λmax of G A Gᵀ
+    res_x! = (R, x, args...) -> Residual_FD_1D!(R, parent(x), args...)
+    fargs  = () -> (q, k, b, uBC, Δx, ∂u∂x, k_ref, false, n)
+    Rw     = zeros(ncx)
+    fsai_λmax!(Mf) = (fsai_preconditioner!(Mf, res_x!, Rw, view(u, 2:ncx+1), fargs()...);
+                      λmax_lanczos(res_x!, Rw, view(u, 2:ncx+1), fargs()...; M=Mf, k=20, bound=:ritz).λmax)
+    if precond === :fsai
+        Mf = FSAIPreconditioner(Rw, view(u, 2:ncx+1)); λmax = fsai_λmax!(Mf)
+    end
     # DR parameters
     p = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
     set_λmax!(p, λmax)
@@ -86,12 +97,17 @@ function main(; n=1.0, ncx, preconditioning, tol, 𝐶, c_fact, nout, ardr=false
         iter  += 1
         # Residual
         Residual_FD_1D!(R, u, q, k, b, uBC, Δx, ∂u∂x, k_ref, true, n, kt, rel)
-        # λmin or AR-DR coefficients
-        update_dr_parameters!(p, R, R0, ∂u∂τ, PC, iter)
-        # Pseudo-rate update
-        ∂u∂τ        .= p.β*∂u∂τ .+ R./PC  # Achtung
-        # Solution update
-        u[2:end-1] .+= p.α*∂u∂τ
+        if precond === :jacobi
+            # λmin or AR-DR coefficients
+            update_dr_parameters!(p, R, R0, ∂u∂τ, PC, iter)
+            # Pseudo-rate update
+            ∂u∂τ        .= p.β*∂u∂τ .+ R./PC  # Achtung
+            # Solution update
+            u[2:end-1] .+= p.α*∂u∂τ
+        else
+            update_dr_parameters!(p, R, R0, ∂u∂τ, Mf, iter)
+            dr_update!(view(u, 2:ncx+1), ∂u∂τ, R, Mf, p)
+        end
         if mod(iter, nout)==0 || iter==1
             # Residual check
             residual_error!(sc, R)
@@ -102,14 +118,16 @@ function main(; n=1.0, ncx, preconditioning, tol, 𝐶, c_fact, nout, ardr=false
             (isnan(err) || err > 1e10) && (verbose && println("diverged at iter $(iter)"); return (xc=xc, xv=xv, u=u, k=k, b=b, PC=PC, λmax=λmax), err_vec, iter_vec)
             # Diagonal preconditioner and maximum eigenvalue
             PC, λmax = preconditioner_and_λmax(preconditioning, Residual_FD_1D!, u, 2:ncx+1, q, k, b, uBC, Δx, ∂u∂x, k_ref, false, n; estimator)
+            precond === :fsai && (λmax = fsai_λmax!(Mf))
             set_λmax!(p, λmax)
         elseif preconditioning && mod(iter, pevery)==0
             # Diagonal preconditioner only (follows the relaxed coefficient)
             PC .= diagonal_preconditioner((R, x, args...) -> Residual_FD_1D!(R, parent(x), args...), zeros(ncx), view(u, 2:ncx+1), q, k, b, uBC, Δx, ∂u∂x, k_ref, false, n).P
+            precond === :fsai && fsai_preconditioner!(Mf, res_x!, Rw, view(u, 2:ncx+1), fargs()...)
         end
     end
 
-    return (xc=xc, xv=xv, u=u, k=k, b=b, PC=PC, λmax=λmax), err_vec, iter_vec
+    return (xc=xc, xv=xv, u=u, k=k, b=b, PC=PC, λmax=λmax, iter=iter), err_vec, iter_vec
 end 
 
 # -------------------------------------------------------#

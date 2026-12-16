@@ -41,6 +41,13 @@ Residual_Stokes2D_DR!(R, X, A, p) = Residual_Stokes2D!(R[1], R[2], parent(X[1]),
     return copy(pc.P[1]), copy(pc.P[2]), λmax
 end
 
+# FSAI preconditioner (DynamicRelaxationTools): coefficients and λmax of G A Gᵀ
+function fsai_and_λmax(res!, R, X, A, p; k=20)
+    Mf = FSAIPreconditioner(R, X)
+    fsai_preconditioner!(Mf, res!, R, X, A, p; base=:zero)
+    return Mf, λmax_lanczos(res!, R, X, A, p; M=Mf, k, base=:zero, bound=:ritz).λmax
+end
+
 # Table B1: x0, y0, r, weak (true) / strong (false)
 const INCLUSIONS = (
     ( 0.0 ,  0.0, 0.2 , true ),
@@ -64,7 +71,8 @@ function viscosity!(η, x, y, η0, ηw, ηs)
 end
 
 # 2D Stokes routine
-@views function Stokes2D(; ncx=128, ncy=128, c_fact=0.5, 𝐶=0.99, nout=100, ph_inner=:fixed, σ_inner=0.3, rel_drop=0.3, ϵ=1e-6, iterMax=500_000, show=true)
+@views function Stokes2D(; ncx=128, ncy=128, c_fact=0.5, 𝐶=0.99, nout=100, ph_inner=:fixed, σ_inner=0.3, rel_drop=0.3, ϵ=1e-6, iterMax=500_000, show=true, precond=:jacobi)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
     # Physics
     Lx, Ly  = 1.0, 1.0  # domain size
     η0      = 1.0  # matrix viscosity
@@ -105,6 +113,9 @@ end
     p = (; Δx, Δy, γ)
     # Diagonal preconditioner and maximum eigenvalue
     PCx, PCy, λmax = preconditioner_and_λmax(Vx, Vy, A, p)
+    if precond === :fsai     # FSAI preconditioner (DynamicRelaxationTools): coefficients, λmax of G A Gᵀ
+        Mf, λmax = fsai_and_λmax(Residual_Stokes2D_DR!, (zero(Rx), zero(Ry)), (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]), A, p)
+    end
     # DR parameters
     dr = DRParams(; c_fact, 𝐶, nout)
     ph = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
@@ -118,7 +129,7 @@ end
     # Stopping (ϵ*sc.err is the error): (Vx, Vy, ∇V), reference at the first check
     sc_g = StoppingCriterion(; rtol=ϵ, measures=:rel)
     iter=0; err_glob=1.0; err_PT=1.0; ePt=1.0; err_evo_V=Float64[]; err_evo_P=Float64[]; err_evo_it=Int[]
-    @time for itPH = 1:200
+    t_loop = @elapsed for itPH = 1:200
         if (err_glob<ϵ) break end
         (!isfinite(err_glob) || err_glob > 1e3) && (@warn "diverged at itPH = $itPH"; break)
         # DR tolerance
@@ -130,14 +141,19 @@ end
             itPT  += 1
             # Residuals
             Residual_Stokes2D!(Rx, Ry, Vx, Vy, A, p)
-            # λmin update
-            update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
-            # Damping + preconditioning
-            ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx
-            ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
-            # DR updates
-            Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
-            Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+            if precond === :jacobi
+                # λmin update
+                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
+                # Damping + preconditioning
+                ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx
+                ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
+                # DR updates
+                Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
+                Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+            else
+                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), Mf, iter)
+                dr_update!((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]), (∂Vx∂τ, ∂Vy∂τ), (Rx, Ry), Mf, dr)
+            end
             # Residual check
             if itPT==1 || mod(iter, nout)==0
                 # Reference
@@ -159,7 +175,8 @@ end
         Pt .+= γ.*(.-∇V)
         invalidate!(dr)
     end
-    @printf("λmax = %1.3e, %d iterations, iter/nx = %.1f\n", λmax, iter, iter/ncx)
+    @printf("%s: λmax = %1.3e, %d iterations, iter/nx = %.1f, %.2f s (%.2f μs/iteration)\n",
+            precond, λmax, iter, iter/ncx, t_loop, 1e6*t_loop/iter)
 
     # Plotting
     if show
@@ -180,7 +197,7 @@ end
         isinteractive() && display(fig)
         save(joinpath(@__DIR__, "..", "img", "Mechanics2D_Stokes_MultipleInclusions.png"), fig, px_per_unit=2)
     end
-    return (; iter, ncx, λmax, Pt=copy(Pt), err_glob)
+    return (; iter, ncx, λmax, Pt=copy(Pt), err_glob, t_loop)
 end
 
 Stokes2D()

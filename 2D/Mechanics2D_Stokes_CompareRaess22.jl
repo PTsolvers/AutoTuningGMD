@@ -50,6 +50,12 @@ end
 end
 # DynamicRelaxationTools interface
 Residual_Stokes2D_DR!(R, X, A, p) = Residual_Stokes2D!(R[1], R[2], parent(X[1]), parent(X[2]), A, p)
+# FSAI preconditioner (DynamicRelaxationTools): coefficients and λmax of G A Gᵀ
+function fsai_and_λmax(res!, R, X, A, p; k=20)
+    Mf = FSAIPreconditioner(R, X)
+    fsai_preconditioner!(Mf, res!, R, X, A, p; base=:zero)
+    return Mf, λmax_lanczos(res!, R, X, A, p; M=Mf, k, base=:zero, bound=:ritz).λmax
+end
 
 @views function preconditioner_and_λmax(Vx, Vy, A, p; estimator=:lanczos, k=20)
     X  = (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1])
@@ -66,7 +72,9 @@ Residual_Stokes2D_DR!(R, X, A, p) = Residual_Stokes2D!(R[1], R[2], parent(X[1]),
 end
 
 # 2D Stokes routine
-@views function Stokes2D(n, solver, noisy; estimator=:lanczos, c_fact=0.7, 𝐶=0.99, nout=100, ph_inner=:fixed, σ_inner=0.3, rel_drop=7e-3)
+@views function Stokes2D(n, solver, noisy; estimator=:lanczos, c_fact=0.7, 𝐶=0.99, nout=100, ph_inner=:fixed, σ_inner=0.3, rel_drop=7e-3,
+                         nc=255, precond=:jacobi, show=true)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
     # Physics
     Lx, Ly  = 10., 10.  # domain size
     r       = 1.0  # inclusion radius
@@ -74,7 +82,7 @@ end
     εbg     =-1.0  # background strain-rate
     smooth  = 10  # like in Raess et al., 2022
     # Numerics
-    ncx, ncy = 255, 255  # numerical grid resolution
+    ncx, ncy = nc, nc  # numerical grid resolution
     nt       = 1  # number of time steps
     ϵ        = 1e-6  # tolerance
     iterMax  = 2e5  # max number of iters
@@ -127,6 +135,9 @@ end
     p = (; Δx, Δy, γ)
     # Diagonal preconditioner and maximum eigenvalue
     PCx, PCy, λmax = preconditioner_and_λmax(Vx, Vy, A, p; estimator)
+    if precond === :fsai     # FSAI preconditioner (DynamicRelaxationTools): coefficients, λmax of G A Gᵀ
+        Mf, λmax = fsai_and_λmax(Residual_Stokes2D_DR!, (zero(Rx), zero(Ry)), (Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]), A, p)
+    end
     # DR parameters
     dr = DRParams(; c_fact, 𝐶, nout)
     ph = PHControl(; mode=ph_inner, σ=σ_inner, rel_drop)
@@ -138,14 +149,14 @@ end
     Vx[2:end-1,:] .= 0  # ensure non zero initial pressure residual
     Vy[:,2:end-1] .= 0  # ensure non zero initial pressure residual
     # Time loop
-    t=0.0; evo_t=[]; evo_Txx=[]; iter=0; err_glob=1.0
+    t=0.0; evo_t=[]; evo_Txx=[]; iter=0; err_glob=1.0; t_loop_all=0.0
     @views for it = 1:nt
         # Stopping (ϵ*sc.err is the error): global (Vx, Vy, ∇V), DR solves (Vx, Vy); references at the first check
         sc_g  = StoppingCriterion(; rtol=ϵ, measures=:rel)
         sc_dr = StoppingCriterion(; rtol=ϵ, measures=:rel)
         iter=0; err_glob=1.0; err_PT=1.0; ePt=1.0; err_evo_V=[]; err_evo_P=[]; err_evo_it=[]
         Txx0.=Txx; Tyy0.=Tyy; Txy0.=Txy
-        @time for itPH = 1:100
+        t_loop = @elapsed for itPH = 1:100
             if (err_glob<ϵ) break end
             # DR tolerance
             ph_begin!(ph, err_glob, ePt, ϵ)
@@ -156,14 +167,19 @@ end
                 itPT  += 1
                 # Residuals
                 Residual_Stokes2D!(Rx, Ry, Vx, Vy, A, p)
-                # λmin update
-                update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
-                # Damping-pong + preconditioning
-                ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
-                ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
-                # PT updates
-                Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
-                Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+                if precond === :jacobi
+                    # λmin update
+                    update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), (PCx, PCy), iter)
+                    # Damping-pong + preconditioning
+                    ∂Vx∂τ .= dr.β.*∂Vx∂τ .+ Rx./PCx  # Achtung
+                    ∂Vy∂τ .= dr.β.*∂Vy∂τ .+ Ry./PCy
+                    # PT updates
+                    Vx[2:end-1,2:end-1] .+= dr.α.*∂Vx∂τ
+                    Vy[2:end-1,2:end-1] .+= dr.α.*∂Vy∂τ
+                else
+                    update_dr_parameters!(dr, (Rx, Ry), (Rx0, Ry0), (∂Vx∂τ, ∂Vy∂τ), Mf, iter)
+                    dr_update!((Vx[2:end-1,2:end-1], Vy[2:end-1,2:end-1]), (∂Vx∂τ, ∂Vy∂τ), (Rx, Ry), Mf, dr)
+                end
                 # Residual check
                 if itPT==1 || mod(iter, nout)==0
                     # Reference
@@ -187,6 +203,10 @@ end
         end
         push!(evo_t, t); push!(evo_Txx, maximum(Txx))
 
+        t_loop_all += t_loop
+        @printf("%s: λmax = %1.3e, %d iterations, iter/nx = %.1f, %.2f s (%.2f μs/iteration)\n",
+                precond, λmax, iter, iter/ncx, t_loop, 1e6*t_loop/iter)
+        show || continue
         # Plotting
         fig = Figure(size=(900, 750))
         ax1 = Axis(fig[1, 1], aspect=DataAspect(), title=L"$P$", xlabel=L"$x$", ylabel=L"$y$")
@@ -210,7 +230,7 @@ end
         @show η_a = mean(ηc)
         
     end
-    return (; iter, ncx, λmax, err_glob)
+    return (; iter, ncx, λmax, err_glob, t_loop=t_loop_all, Pt=copy(Pt))
 end
 
 n = 8

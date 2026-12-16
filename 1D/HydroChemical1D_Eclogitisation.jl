@@ -127,6 +127,20 @@ function preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s; v0=noth
          λmax_lanczos!(lw, Residual_HC_sym_DR!, Rw, yw, M, p, LU, s; D=pc.D, k=kwarm, base=:zero, bound=:sharp, v0)
     return l.λmax, l.u
 end
+# FSAI preconditioner (DynamicRelaxationTools) of the symmetrised linearisation and λmax of G A Gᵀ
+function fsai_preconditioner_and_λmax!(Mf, lw, yw, Rw, ρT, M, p, LU, s; v0=nothing, k=20, kwarm=5)
+    set_bc!(ρT, s.t, p)
+    properties!(M, ρT, p, LU)
+    transmissivity!(M.Cv_lin, M, p)
+    for i in eachindex(ρT)
+        M.sqS[i] = sqrt(max(Itp1D_rev_maxslope1(LU.ρT_lt, LU.Pf_lt, ρT[i], s.δρ), 0.0))
+    end
+    fsai_preconditioner!(Mf, Residual_HC_sym_DR!, Rw, yw, M, p, LU, s; base=:zero)
+    l = v0 === nothing ?
+        λmax_lanczos!(lw, Residual_HC_sym_DR!, Rw, yw, M, p, LU, s; M=Mf, k,        base=:zero, bound=:ritz) :
+        λmax_lanczos!(lw, Residual_HC_sym_DR!, Rw, yw, M, p, LU, s; M=Mf, k=kwarm, base=:zero, bound=:sharp, v0)
+    return l.λmax, l.u
+end
 
 # Look-up table
 function plot_lut(Pf_lt, ρs_tot, ρs_lt, ρf_lt, ρT_lt)
@@ -170,7 +184,8 @@ function state_frame!(mv, M, ρT, t, it_evo)
 end
 
 function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout, δρ=50.0, ardr=false, nrestart=10, kwarm=5, ϵ=1e-8,
-                   niter=50_000, verbose=false, show=true, nplot=2, extrap=2)
+                   niter=50_000, verbose=false, show=true, nplot=2, extrap=2, precond=:jacobi)
+    precond in (:jacobi, :fsai) || throw(ArgumentError("precond: :jacobi or :fsai"))
 
     # Physical parameters
     Lx        = 0.05  # model length [m]
@@ -221,6 +236,7 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
     Rw = zeros(ncx)
     ws = ProbeWorkspace(Rw, yw; rowsums=false)
     lw = LanczosWorkspace(Rw, yw; k=20)
+    Mf = precond === :fsai ? FSAIPreconditioner(Rw, yw) : nothing
     dr = DRParams(; c_fact, 𝐶, nout, ardr, nrestart)
     ex = extrap > 1 ? Extrapolation(x; p=extrap) : nothing  # initial guess of each step (extrap = 0: previous solution)
     sc = StoppingCriterion(; rtol=ϵ, measures=:rel)  # ‖R‖/‖R⁰‖, reference: residual at the previous solution
@@ -246,17 +262,26 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
         iter = 0
         for attempt = 1:2  # second attempt: from the previous solution
             # Preconditioner and λmax
-            λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s)
+            if precond === :jacobi
+                λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s)
+            else
+                λmax, v_ritz = fsai_preconditioner_and_λmax!(Mf, lw, yw, Rw, ρT, M, p, LU, s)
+            end
             set_λmax!(dr, λmax); reset_ardr!(dr)
             # Pseudo transient loop
             for outer iter = 1:niter
                 # Residual
                 Residual_HC!(R, ρT, M, p, LU, s)
-                # λmin or AR-DR coefficients
-                update_dr_parameters!(dr, R, R0, ∂ρT∂τ, PC, iter)
-                # Pseudo-rate and density updates
-                ∂ρT∂τ .= dr.β .* ∂ρT∂τ .+ R ./ PC
-                x     .+= dr.α .* ∂ρT∂τ
+                if precond === :jacobi
+                    # λmin or AR-DR coefficients
+                    update_dr_parameters!(dr, R, R0, ∂ρT∂τ, PC, iter)
+                    # Pseudo-rate and density updates
+                    ∂ρT∂τ .= dr.β .* ∂ρT∂τ .+ R ./ PC
+                    x     .+= dr.α .* ∂ρT∂τ
+                else
+                    update_dr_parameters!(dr, R, R0, ∂ρT∂τ, Mf, iter)
+                    dr_update!(x, ∂ρT∂τ, R, Mf, dr)
+                end
                 if iter==1 || mod(iter, nout) == 0
                     residual_error!(sc, R)
                     verbose && @printf("Step %04d --- Iteration %06d: ||R||/||R0|| = %1.3e, λmax = %.4f, λmin = %.3e\n", it, iter, sc.rel[1], dr.λmax, dr.λmin)
@@ -266,7 +291,11 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
                 if mod(iter, nprobe) == 0
                     # Nonlinear problem
                     ok = try
-                        λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s; v0=v_ritz, kwarm)
+                        if precond === :jacobi
+                            λmax, v_ritz = preconditioner_and_λmax!(PC, ws, lw, yw, Rw, ρT, M, p, LU, s; v0=v_ritz, kwarm)
+                        else
+                            λmax, v_ritz = fsai_preconditioner_and_λmax!(Mf, lw, yw, Rw, ρT, M, p, LU, s; v0=v_ritz, kwarm)
+                        end
                         true
                     catch e
                         e isa ArgumentError || rethrow(e)
@@ -281,6 +310,7 @@ function main_HC(; nt=100, ncx=101, 𝐶=0.99, c_fact=0.9, nout=10, nprobe=nout,
             (diverged && q > 1 && restore_previous!(x, ex)) || break
             verbose && @printf("Step %04d: retry from the previous solution\n", it)
             iter_tot += iter; diverged = false; q = 1; ∂ρT∂τ .= 0.0
+            precond === :fsai && reset_momentum!(Mf)
         end
         iter_tot += iter; push!(it_evo, iter)
         diverged && (verbose && @printf("diverged at step %d\n", it); break)

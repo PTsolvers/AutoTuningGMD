@@ -22,13 +22,13 @@ TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
 WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [sources]
-DynamicRelaxationTools = {rev = "stopping-criteria", url = "https://github.com/tduretz/DynamicRelaxationTools.jl"}
+DynamicRelaxationTools = {rev = "main", url = "https://github.com/tduretz/DynamicRelaxationTools.jl"}
 JustPIC = {rev = "main", url = "https://github.com/JuliaGeodynamics/JustPIC.jl.git"}
 
 [compat]
 CairoMakie = "0.15.6"
 CellArrays = "0.3.2"
-DynamicRelaxationTools = "0.2"
+DynamicRelaxationTools = "0.3"
 JLD2 = "0.6.2"
 JustPIC = "0.5.11"
 LinearAlgebra = "1.11.0"
