@@ -28,7 +28,7 @@ JustPIC = {rev = "main", url = "https://github.com/JuliaGeodynamics/JustPIC.jl.g
 [compat]
 CairoMakie = "0.15.6"
 CellArrays = "0.3.2"
-DynamicRelaxationTools = "0.3"
+DynamicRelaxationTools = "0.1"
 JLD2 = "0.6.2"
 JustPIC = "0.5.11"
 LinearAlgebra = "1.11.0"
