@@ -3,7 +3,11 @@
 # boundary conditions), with the solver of DynamicRelaxationTools:
 #   precond = :jacobi  diagonal by probing, λmax by Lanczos, λ-based damping (the solver of the article)
 #   precond = :bpx     BPX (Bramble-Pasciak-Xu) additive multilevel preconditioner, AR-DR
-#   precond = :vcycle  multiplicative V-cycle (damped Jacobi smoothing), AR-DR
+#   precond = :vcycle  multiplicative V-cycle, AR-DR
+#     multilevel options: smoother = :jacobi | :star (edge stars) | :chebyshev | :chebyshev_star (V-cycle only),
+#                         transfer = :linear | :flux (flux-preserving, robust in γ/η with the star smoothers)
+#   precond = :edgestar    star patches around the grid edges (4×4 blocks, additive Schwarz), AR-DR
+#   precond = :vertexstar  star patches around the grid vertices (12×12 blocks), AR-DR
 # The multilevel preconditioners use rediscretised coarse levels: the same residual on grids nc/2, nc/4, ... with the
 # viscosity of the inclusions averaged over each (coarse) vertex control volume.
 # Phases: the original scripts use JustPIC particles only to set the initial phases; here the phase fractions of each
@@ -13,7 +17,7 @@
 # Float32 limits the attainable relative residual (≈ eps·nc² times the viscosity contrast effect): use ϵ ≳ 1e-3 there,
 # with defect correction (dc = true, the Float32 default): DR on the correction δ of each PH iteration, u += δ after.
 #
-# Usage: julia -t auto --project=../.. Stokes3D_FD_MultiInclusion_KA.jl [cpu|cpu32|metal|cuda] nc precond...
+# Usage: [SMOOTHER=star TRANSFER=flux] julia -t auto --project=../.. Stokes3D_FD_MultiInclusion_KA.jl [cpu|cpu32|metal|cuda] nc precond...
 #        e.g.  julia -t 8 --project=../.. Stokes3D_FD_MultiInclusion_KA.jl cpu 64 jacobi bpx vcycle
 #        (Metal or CUDA must be installed in the active environment; tolerance: EPS=1e-4 julia ...)
 using KernelAbstractions, DynamicRelaxationTools, LinearAlgebra, Printf, Statistics
@@ -33,8 +37,8 @@ const η0 = (1e0, 1e-2, 1e2)              # viscosity of the phases
 ############################################## KERNELS ##############################################
 
 # Vertex viscosity: harmonic average of the phases over the vertex control volume (ns³ samples, clipped to the domain)
-@kernel inbounds=true function vertex_viscosity!(ηv, S, ηph, Δ, ns)
-    i, j, k = @index(Global, NTuple)
+@kernel inbounds=true function vertex_viscosity!(ηv, S, ηph, Δ, ns, avg, k0)
+    i, j, k = @index(Global, NTuple); k += k0
     T  = eltype(ηv); h = T(0.5)
     x, y, z = -h + (i - 1) * Δ[1], -h + (j - 1) * Δ[2], -h + (k - 1) * Δ[3]
     xl, xh = max(x - Δ[1] / 2, -h), min(x + Δ[1] / 2, h)
@@ -54,7 +58,9 @@ const η0 = (1e0, 1e-2, 1e2)              # viscosity of the phases
         c3 += ifelse(ph == T(3), one(T), zero(T))
     end
     n  = T(ns)^3; c1 = n - c2 - c3
-    ηv[i, j, k] = n / (c1 / ηph[1] + c2 / ηph[2] + c3 / ηph[3])
+    ηv[i, j, k] = avg == 1 ? (c1 * ηph[1] + c2 * ηph[2] + c3 * ηph[3]) / n :                       # arithmetic
+                  avg == 2 ? exp((c1 * log(ηph[1]) + c2 * log(ηph[2]) + c3 * log(ηph[3])) / n) :     # geometric
+                             n / (c1 / ηph[1] + c2 / ηph[2] + c3 / ηph[3])                          # harmonic
 end
 
 # Centre (8 vertices) and edge (2 vertices) viscosities: arithmetic averages (interp_g2g = 0 of the original)
@@ -84,6 +90,8 @@ end
     A[i, j, 1] = A[i, j, 2]; A[i, j, n] = A[i, j, n-1]
 end
 
+gam(γ::Number, I, J, K) = γ
+gam(γ::AbstractArray, I, J, K) = γ[I, J, K]
 # Divergence and stresses (ComputeStrainRates! + ComputeStress_SchurComplement! of the original, fused): τ = 2η ε̇ + γ ∇V I
 @kernel inbounds=true function stress!(τxx, τyy, τzz, τxy, τxz, τyz, ∇V, Vx, Vy, Vz, ηc, ηxy, ηxz, ηyz, γ, _Δ)
     i, j, k = @index(Global, NTuple)
@@ -95,7 +103,7 @@ end
         dVz = (Vz[I, J, K] - Vz[I, J, K-1]) * _Δz
         div = dVx + dVy + dVz
         ∇V[I, J, K] = div
-        η2 = two * ηc[I, J, K]; p = γ * div
+        η2 = two * ηc[I, J, K]; p = gam(γ, I, J, K) * div
         τxx[I, J, K] = η2 * (dVx - t3 * div) + p
         τyy[I, J, K] = η2 * (dVy - t3 * div) + p
         τzz[I, J, K] = η2 * (dVz - t3 * div) + p
@@ -175,7 +183,7 @@ Arrays, viscosity and residual arguments on an nc³ grid. Pure shear boundary (a
 unless given (coarse levels get the fine γ). `top` scales the stress-free top rows of Ry (0.5: symmetric operator,
 half control volume; the solution is unchanged).
 """
-function problem(nc, T, backend; ns=4, γ=nothing, γfact=15, ε̇bg=1.0, top=0.5)
+function problem(nc, T, backend; ns=4, γ=nothing, γfact=15, ε̇bg=1.0, top=0.5, ηavg=0, γmode=:const)
     nx = ny = nz = nc
     Δ  = (T(1 / nx), T(1 / ny), T(1 / nz)); _Δ = map(inv, Δ)
     z(d...) = KA.zeros(backend, T, d...)
@@ -193,9 +201,15 @@ function problem(nc, T, backend; ns=4, γ=nothing, γfact=15, ε̇bg=1.0, top=0.
     η  = (; v=z(nx + 1, ny + 1, nz + 1), c=z(nx + 2, ny + 2, nz + 2), xy=z(nx + 1, ny + 1, nz), xz=z(nx + 1, ny, nz + 1),
             yz=z(nx, ny + 1, nz + 1))
     S  = dev(permutedims(hcat(collect(XC), collect(YC), collect(ZC), collect(RC), collect(Float64.(PH)))))
-    launch(vertex_viscosity!, size(η.v), η.v, S, map(T, η0), Δ, ns)
+    # in z-slabs of ≤ 2e8 sample-inclusion tests (one long kernel can hit the GPU watchdog: Metal CommandBufferError)
+    nk = max(1, floor(Int, 2e8 / ((nx + 1) * (ny + 1) * ns^3 * size(S, 2))))
+    for k0 in 0:nk:nz
+        launch(vertex_viscosity!, (nx + 1, ny + 1, min(nk, nz + 1 - k0)), η.v, S, map(T, η0), Δ, ns, ηavg, k0)
+        KA.synchronize(backend)
+    end
     launch(centre_edge_viscosity!, size(η.v), η.c, η.xy, η.xz, η.yz, η.v)
-    γ  = γ === nothing ? T(γfact * sum(view(η.c, 2:nx+1, 2:ny+1, 2:nz+1)) / nc^3) : T(γ)
+    γ  = γmode === :eta ? T(γfact) .* η.c :                          # γ/η = γfact in every cell
+         γ === nothing ? T(γfact * sum(view(η.c, 2:nx+1, 2:ny+1, 2:nz+1)) / nc^3) : T(γ)
     τ  = (; xx=z(nx + 2, ny + 2, nz + 2), yy=z(nx + 2, ny + 2, nz + 2), zz=z(nx + 2, ny + 2, nz + 2),
             xy=z(nx + 1, ny + 1, nz + 2), xz=z(nx + 1, ny + 2, nz + 1), yz=z(nx + 2, ny + 1, nz + 1))
     P, ∇V = z(nx + 2, ny + 2, nz + 2), z(nx + 2, ny + 2, nz + 2)
@@ -204,10 +218,10 @@ function problem(nc, T, backend; ns=4, γ=nothing, γfact=15, ε̇bg=1.0, top=0.
 end
 
 # Rediscretised levels nc, nc/2, ... (≥ nmin cells), each with its own arrays; the fine γ on every level
-function levels(nc, T, backend; γ, ns=4, nmin=4)
+function levels(nc, T, backend; γ, ns=4, nmin=4, ηavg=0, γmode=:const, γfact=15)
     lv = []; m = nc; q = ns
     while true
-        p = problem(m, T, backend; ns=min(q, 16), γ)
+        p = problem(m, T, backend; ns=min(q, 16), γ=(γmode === :eta ? nothing : γ), γfact, γmode, ηavg=(m == nc ? 0 : ηavg))
         push!(lv, (; R=p.R, x=p.X, args=p.args, mask=p.mask))
         (m ÷ 2 < nmin || isodd(m)) && break
         m ÷= 2; q *= 2
@@ -215,19 +229,24 @@ function levels(nc, T, backend; γ, ns=4, nmin=4)
     return lv
 end
 
-const LAYOUT = ((:face, :cell, :cell), (:cell, :node, :cell), (:cell, :cell, :face))   # Vx, Vy, Vz
+const LAYOUT = ((:face, :cell, :cell), (:cell, :node, :cell), (:cell, :cell, :face))   # Vx, Vy, Vz: linear transfer
+# flux-preserving (Raviart–Thomas) transfer: linear along each velocity's normal, constant across
+const LAYOUT_FLUX = ((:face, :cell_constant, :cell_constant), (:cell_constant, :node, :cell_constant),
+                     (:cell_constant, :cell_constant, :face))
 
 ############################################## SOLVER ##############################################
 
 sync(x) = KA.synchronize(get_backend(x))
 
 function Stokes3D(; nc=32, backend=CPU(), T=Float64, precond=:jacobi, ϵ=(T == Float32 ? 1e-3 : 1e-6), rel_drop=1e-2, ϵ_floor=ϵ / 10,
-                    c_fact=0.5, 𝐶=0.99, nout=(precond === :jacobi ? 100 : 10), γfact=15, ns=4, itmax=500_000, nPH=200,
-                    ardr=(precond !== :jacobi), dc=(T == Float32), verbose=true)
-    precond in (:jacobi, :bpx, :vcycle) || throw(ArgumentError("precond: :jacobi, :bpx or :vcycle"))
-    pb = problem(nc, T, backend; ns, γfact)
+                    c_fact=0.5, 𝐶=0.99, nout=(precond in (:bpx, :vcycle) ? 10 : 100), γfact=15, ns=4, itmax=500_000, nPH=200,
+                    ardr=(precond !== :jacobi), dc=(T == Float32), smoother=:jacobi, transfer=:linear, ηavg=0, γmode=:const, verbose=true)
+    precond in (:jacobi, :bpx, :vcycle, :edgestar, :vertexstar) ||
+        throw(ArgumentError("precond: :jacobi, :bpx, :vcycle, :edgestar or :vertexstar"))
+    pb = problem(nc, T, backend; ns, γfact, γmode)
     (; X, R, args, mask, P, ∇V, γ) = pb
-    verbose && @printf("%s %s, nc = %d, γ = %.3e, η ∈ [%.1e, %.1e]\n", string(typeof(backend).name.name), T, nc, γ,
+    γp = γ isa Number ? γ : view(γ, 2:nc+1, 2:nc+1, 2:nc+1)          # PH update
+    verbose && @printf("%s %s, nc = %d, γ = %.3e, η ∈ [%.1e, %.1e]\n", string(typeof(backend).name.name), T, nc, sum(γp) / length(γp),
                        minimum(pb.η.v), maximum(pb.η.v))
     # preconditioner and λmax
     sync(P); tsetup = @elapsed begin
@@ -236,8 +255,15 @@ function Stokes3D(; nc=32, backend=CPU(), T=Float64, precond=:jacobi, ϵ=(T == F
             Pc = map(copy, pc.P); s = pc.s
             λ  = λmax_lanczos(residual!, R, X, args...; D=pc.D, mask, k=20, base=:zero, bound=:ritz).λmax
             dr = DRParams(T; ardr, c_fact, 𝐶, nout, s)
+        elseif precond in (:edgestar, :vertexstar)
+            pl = patch_preconditioner(residual!, R, X, args...; mask, base=:zero,
+                                      center=(precond === :edgestar ? :edge : :vertex))
+            Pc = pl.M; s = pl.s
+            λ  = λmax_lanczos(residual!, R, X, args...; M=Pc, mask, k=40, base=:zero, bound=:sharp).λmax
+            dr = DRParams(T; ardr=true, 𝐶, nout, s)
         else
-            Pc = MultilevelPreconditioner(residual!, levels(nc, T, backend; γ, ns); layout=LAYOUT, kind=precond)
+            Pc = MultilevelPreconditioner(residual!, levels(nc, T, backend; γ, ns, ηavg, γmode, γfact); kind=precond, smoother,
+                                          layout=(transfer === :flux ? LAYOUT_FLUX : LAYOUT))
             λ  = λmax_multilevel!(Pc).λmax; s = Pc.s[]
             dr = DRParams(T; ardr=true, 𝐶, nout, s)
         end
@@ -251,7 +277,7 @@ function Stokes3D(; nc=32, backend=CPU(), T=Float64, precond=:jacobi, ϵ=(T == F
     refV = refP = 1.0; errV = 1.0
     R0, ∂V = zeros_like(R), zeros_like(X)
     args0 = (args[1:4]..., zero(T), args[6:7]...)                       # γ = 0: Stokes residual (reference)
-    nlev = precond === :jacobi ? 1 : length(Pc.probs)
+    nlev = precond in (:bpx, :vcycle) ? length(Pc.probs) : 1
     # defect correction: correction velocities (zero boundary values), zero pressure, own stresses and ∇V; same η, γ
     zl(A) = KA.zeros(backend, T, size(A)...)
     Vδ = dc ? map(zl, pb.V) : pb.V
@@ -286,7 +312,7 @@ function Stokes3D(; nc=32, backend=CPU(), T=Float64, precond=:jacobi, ϵ=(T == F
             verbose && @printf("  itPH = %03d iter = %06d iter/nc = %5.0f  err = %.3e  [V = %.3e, ∇V = %.3e]\n",
                                outer, iter, iter / nc, err, errV, ePt)
             verbose && flush(stdout)
-            view(P, 2:nc+1, 2:nc+1, 2:nc+1) .-= γ .* view(∇V, 2:nc+1, 2:nc+1, 2:nc+1)       # PH pressure update
+            view(P, 2:nc+1, 2:nc+1, 2:nc+1) .-= γp .* view(∇V, 2:nc+1, 2:nc+1, 2:nc+1)       # PH pressure update
             invalidate!(dr)
             sync(P)
         end
@@ -315,16 +341,21 @@ function Stokes3D(; nc=32, backend=CPU(), T=Float64, precond=:jacobi, ϵ=(T == F
                 residual_dc!(Rδ, Xδ, Ru, argsδ...)
                 update_dr_parameters!(dr, Rδ, R0, ∂V, Pc, iter; mask)
                 dr_update!(Xδ, ∂V, Rδ, Pc, dr; mask)
-                iter % nout == 0 && sqrt(sum(c -> nrm(c)^2, Rδ)) / refV <= ϵ_dr && break
+                if iter % nout == 0
+                    eδ = sqrt(sum(c -> nrm(c)^2, Rδ)) / refV
+                    (eδ <= ϵ_dr || !isfinite(eδ) || eδ > 1e10) && break
+                end
             end
+            iter >= itmax && break
             foreach((x, d) -> (x .+= d), X, Xδ)                                    # u += δ
             residual!(R, X, args...)                                               # ∇V(u) for the PH update
-            view(P, 2:nc+1, 2:nc+1, 2:nc+1) .-= γ .* view(∇V, 2:nc+1, 2:nc+1, 2:nc+1)
+            view(P, 2:nc+1, 2:nc+1, 2:nc+1) .-= γp .* view(∇V, 2:nc+1, 2:nc+1, 2:nc+1)
             sync(P)
         end
     end
     @printf("RESULT,%s,%s,%d,%s,%d,%d,%d,%.2e,%.3f,%.3f,%.3f\n", string(typeof(backend).name.name), T, nc,
-            string(precond) * (dc ? "+dc" : ""),
+            string(precond) * (precond in (:bpx, :vcycle) ? "/$smoother/$transfer/η$ηavg" : "") * (γmode === :eta ? "/γη" : "") *
+            (dc ? "+dc" : ""),
             nlev, itPH, iter, err, tsetup, tsolve, 1e3 * tsolve / max(iter, 1)); flush(stdout)
     return (; iter, itPH, err, tsetup, tsolve, pb)
 end
@@ -345,8 +376,13 @@ if abspath(PROGRAM_FILE) == @__FILE__
     println("RESULT,backend,T,nc,precond,levels,itPH,iter,err,tsetup,tsolve,ms_per_iter")
     ϵ = haskey(ENV, "EPS") ? parse(Float64, ENV["EPS"]) : (T == Float32 ? 1e-3 : 1e-6)
     dc = haskey(ENV, "DC") ? ENV["DC"] == "1" : T == Float32                             # DC=0 / DC=1
-    Base.invokelatest(Stokes3D; nc=16, backend, T, precond=pcs[1], ϵ, dc, verbose=false)   # compile
+    smoother = Symbol(get(ENV, "SMOOTHER", "jacobi"))      # multilevel: jacobi, star, chebyshev, chebyshev_star
+    transfer = Symbol(get(ENV, "TRANSFER", "linear"))      # multilevel: linear, flux
+    γfact    = parse(Float64, get(ENV, "GFACT", "15"))     # γ = γfact × mean(η_c)
+    ηavg     = parse(Int, get(ENV, "ETAAVG", "0"))         # coarse levels: 0 harmonic, 1 arithmetic, 2 geometric
+    γmode    = Symbol(get(ENV, "GMODE", "const"))          # const: γ = γfact mean(η); eta: γ = γfact η (per cell)
+    Base.invokelatest(Stokes3D; nc=16, backend, T, precond=pcs[1], ϵ, dc, smoother, transfer, verbose=false)   # compile
     for p in pcs
-        Base.invokelatest(Stokes3D; nc, backend, T, precond=p, ϵ, dc)
+        Base.invokelatest(Stokes3D; nc, backend, T, precond=p, ϵ, dc, smoother, transfer, γfact, ηavg, γmode)
     end
 end
