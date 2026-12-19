@@ -412,9 +412,7 @@ end
             nxcell, 
             max_xcell,
             min_xcell, 
-            values(verts),
-            values(Δ),
-            values(Nc)
+            values(verts)...                # current JustPIC API: vertices only (spacing and sizes from them)
         ) # random position by default
 
         # Initialise phase field
