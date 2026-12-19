@@ -7,3 +7,4 @@ Manifest.toml
 *.vts
 *.jld2
 *.mat
+!1D/LUT_plagio_eclo.mat
